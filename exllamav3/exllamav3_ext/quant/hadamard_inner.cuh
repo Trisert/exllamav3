@@ -172,6 +172,17 @@ __device__ inline half2 shuffle_had_h2x32(half2 v, int lane_id)
     return v;
 }
 
+__device__ __forceinline__ half4 load_half4_cg(const half4* ptr)
+{
+#if EXL3_SM60 || EXL3_SM75
+    uint2 v;
+    asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return *reinterpret_cast<const half4*>(&v);
+#else
+    return *ptr;
+#endif
+}
+
 // Half vector, half scales
 
 template <bool pre_scale, bool post_scale>
@@ -187,7 +198,7 @@ void had_hf_r_128_inner
     int t = threadIdx.x & 31;
 
     // Load
-    half4 v = ((half4*) input_ptr)[t];
+    half4 v = load_half4_cg(((const half4*) input_ptr) + t);
 
     // Pre scale
     if constexpr (pre_scale)
@@ -227,6 +238,61 @@ void had_hf_r_128_inner
     }
 
     // Store
+    ((half4*) output_ptr)[t] = v;
+}
+
+// Gated input (SwiGLU down projection): v = silu(g) * u per element, the half2 arithmetic of act_mul_kernel_h
+// (activation_kernels.cuh, ACT_SILU, act_limit 0), then the pre-scaled 128-point transform of had_hf_r_128_inner;
+// bit-identical to act_mul followed by had_hf_r_128_inner<true, false> on its output
+inline __device__
+void had_hf_r_128_gated
+(
+    const half* __restrict__ g_ptr,
+    const half* __restrict__ u_ptr,
+    half* __restrict__ output_ptr,
+    const half* __restrict__ scale,
+    const float r_scale
+)
+{
+    int t = threadIdx.x & 31;
+
+    const half4 g = load_half4_cg(((const half4*) g_ptr) + t);
+    const half4 u = load_half4_cg(((const half4*) u_ptr) + t);
+    auto silu2 = [] (half2 x)
+    {
+        half2 one = __float2half2_rn(1.0f);
+        half2 e = h2exp(__hneg2(x));
+        half2 r = h2rcp(__hadd2(one, e));
+        return __hmul2(x, r);
+    };
+    half4 v;
+    v.x = __hmul2(silu2(g.x), u.x);
+    v.y = __hmul2(silu2(g.y), u.y);
+
+    {
+        int i = blockIdx.y * 32 + t;
+        half4 scales = ((half4*) scale)[i];
+        v.x = __hmul2(v.x, scales.x);
+        v.y = __hmul2(v.y, scales.y);
+    }
+
+    float v0 = __half2float(__low2half(v.x));
+    float v1 = __half2float(__high2half(v.x));
+    float v2 = __half2float(__low2half(v.y));
+    float v3 = __half2float(__high2half(v.y));
+    float s0 = v0 + v1;
+    float d0 = v0 - v1;
+    float s1 = v2 + v3;
+    float d1 = v2 - v3;
+    float h0 = s0 + s1;
+    float h1 = d0 + d1;
+    float h2 = s0 - s1;
+    float h3 = d0 - d1;
+
+    shuffle_had_f4x32(h0, h1, h2, h3, t);
+    v.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
+    v.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+
     ((half4*) output_ptr)[t] = v;
 }
 
@@ -426,7 +492,7 @@ void had_hf_r_128_guad_inner
     // Load. In non-gated mode the g buffer holds no data (its GEMM is skipped); the gate lane
     // is synthesized from u in the activation switch below
     half4 vg = {};
-    half4 vu = ((half4*) input_ptr_u)[t];
+    half4 vu = load_half4_cg(((const half4*) input_ptr_u) + t);
 
     // Hadamard
     vu = had(vu);
@@ -439,7 +505,7 @@ void had_hf_r_128_guad_inner
 
     if (act_function != ACT_RELU2_NOGATE)
     {
-        vg = ((half4*) input_ptr_g)[t];
+        vg = load_half4_cg(((const half4*) input_ptr_g) + t);
         vg = had(vg);
         half4 scales_g = ((half4*) post_scale_g)[i];
         vg.x = __hmul2(vg.x, scales_g.x);
@@ -534,7 +600,7 @@ void had_hf_r_128_d_inner
     int t = threadIdx.x & 31;
 
     // Load
-    half4 v = ((half4*) input_ptr)[t];
+    half4 v = load_half4_cg(((const half4*) input_ptr) + t);
 
     // 4 element had
     float v0 = __half2float(__low2half(v.x));

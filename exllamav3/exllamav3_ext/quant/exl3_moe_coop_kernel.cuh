@@ -387,7 +387,8 @@ __device__ __forceinline__ void gemv_tile
     int k_end,
     int ntiles,
     int group,                          // block column group of tile_cols<WIDE>() columns
-    float* __restrict__ sh_red          // [WKK][ROWS][TCOLS] (also aliases double-buffered sh_stage)
+    float* __restrict__ sh_red,         // [WKK][ROWS][TCOLS] (also aliases double-buffered sh_stage)
+    bool m34                            // sm_60, 2..4 rows: one output per lane (p.m34)
 )
 {
     constexpr bool REG = HALF ? false : tile_reg<bits, WIDE>();
@@ -432,6 +433,17 @@ __device__ __forceinline__ void gemv_tile
     const bool r0_ok = r0 < nrows;
     const size_t a_row0 = r0_ok ? (size_t) rows[r0] * a_stride2 : 0;
     const half2 hzero = __half2half2(__ushort_as_half(0));
+    // sm_60, single row (decode): direct dot product instead of the shuffle-emulated MMA. Block-uniform
+    const bool direct = EXL3_SM60 && nrows == 1;
+    const size_t a_row_direct = direct ? (size_t) rows[0] * a_stride2 : 0;
+    // sm_60, 2..4 rows (MTP verify): the emulated MMA's arithmetic with one output per lane and n8 fragment
+    // (row lane % 4, column lane / 4), as MMODE 4 of exl3_gemv_kernel: 8 shuffles + 8 HFMA2 per fragment
+    // instead of 16 + 32, no A gather. Bit-identical: same HFMA2 chain, pair sum and fp16 run sum, kept in
+    // the low half of ch[t][f][0] (high half stays zero) and folded into acc0[t][f].x. Block-uniform
+    const bool trans = EXL3_SM60 && m34 && nrows >= 2 && nrows <= 4;
+    const int rt = lane & 3;
+    const bool rt_ok = rt < nrows;
+    const size_t a_row_t = (trans && rt_ok) ? (size_t) rows[rt] * a_stride2 : 0;
 
     [[maybe_unused]] const DqLaneMeta<bits, HALF> dq_meta(lane);
     [[maybe_unused]] int x_src_a = 0, x_src_b = 0, x_s2 = 0;
@@ -456,15 +468,19 @@ __device__ __forceinline__ void gemv_tile
     const uint32_t* bp = B32 + (size_t) ks0 * slice_stride + (group * WN + wn) * GWORDS + lane;
     [[maybe_unused]] uint32_t* stage0 = ((uint32_t*) sh_red) + warp * (2 * GWORDS);
 
-    auto ld_b = [&] (int i, int l) -> uint32_t
+    // off: uint32 offset of the k-slice from bp
+    auto ld_b_off = [&] (size_t off, int l) -> uint32_t
     {
         if constexpr (REG && bits == 3)
-            return lane < 24 ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
+            return lane < 24 ? __ldcs(bp + off + l * LSTRIDE) : 0;
         else if constexpr (!REG && (GWORDS % 32 != 0))
-            return (l * 32 + lane < GWORDS) ? __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE) : 0;
+            return (l * 32 + lane < GWORDS) ? __ldcs(bp + off + l * LSTRIDE) : 0;
         else
-            return __ldcs(bp + (size_t) i * slice_stride + l * LSTRIDE);
+            return __ldcs(bp + off + l * LSTRIDE);
     };
+    auto ld_b = [&] (int i, int l) -> uint32_t { return ld_b_off((size_t) i * slice_stride, l); };
+    // sm_60: running offset of the next prefetch slice (see exl3_gemv_kernel)
+    [[maybe_unused]] size_t pf_off = (size_t) PF_ * slice_stride;
 
     uint32_t pf[PF_][LOADS];
     #pragma unroll
@@ -495,8 +511,9 @@ __device__ __forceinline__ void gemv_tile
             {
                 #pragma unroll
                 for (int l = 0; l < LOADS; ++l)
-                    pf[d][l] = ld_b(i + PF_, l);
+                    pf[d][l] = EXL3_SM60 ? ld_b_off(pf_off, l) : ld_b(i + PF_, l);
             }
+            if constexpr (EXL3_SM60) pf_off += slice_stride;
 
             [[maybe_unused]] uint32_t* stage = stage0 + (d & 1) * GWORDS;
             if constexpr (!REG)
@@ -510,22 +527,66 @@ __device__ __forceinline__ void gemv_tile
 
             // A fragment: lane covers row lane/4, k pairs (2(lane%4), +1) and (+8, +9)
             const size_t a_col = (size_t) (ks0 + i) * 8 + (lane & 3);
-            const half2 ah0 = r0_ok ? A2[a_row0 + a_col] : hzero;
-            const half2 ah2 = r0_ok ? A2[a_row0 + a_col + 4] : hzero;
+            [[maybe_unused]] half2 x01 = hzero, x23 = hzero;
             [[maybe_unused]] FragB a01, a23;
-            if constexpr (!RAW_MUL1)
+            [[maybe_unused]] half2 a_rows[2][8];
+            [[maybe_unused]] uint32_t au0 = 0, au2 = 0;
+            if constexpr (EXL3_SM60)
             {
-                a01[0] = ah0; a01[1] = hzero;
-                a23[0] = ah2; a23[1] = hzero;
+                if (direct)
+                {
+                    // Single row on sm_60: lane (g, t) holds B column g at the k pairs it loads from A here, so the
+                    // dot product needs no gather (see exl3_gemv_kernel.cuh)
+                    x01 = A2[a_row_direct + a_col];
+                    x23 = A2[a_row_direct + a_col + 4];
+                }
+                else if (trans)
+                {
+                    // Row lane % 4, k pairs 0..7 of the slice (the a_rows[0] the gather would build for that row)
+                    if (rt_ok)
+                    {
+                        const uint4* ap = (const uint4*) (A2 + a_row_t + (size_t) (ks0 + i) * 8);
+                        const uint4 u0 = ap[0];
+                        const uint4 u1 = ap[1];
+                        const uint32_t uw[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) a_rows[0][j] = *reinterpret_cast<const half2*>(&uw[j]);
+                    }
+                    else
+                    {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) a_rows[0][j] = hzero;
+                    }
+                }
+                else
+                {
+                    a01[0] = r0_ok ? A2[a_row0 + a_col] : hzero;
+                    a23[0] = r0_ok ? A2[a_row0 + a_col + 4] : hzero;
+                    a01[1] = hzero;
+                    a23[1] = hzero;
+#if EXL3_SM60
+                    exl3_gather_a_row0(a01, a23, a_rows);
+#endif
+                }
             }
             else
             {
-                float2 f01 = __half22float2(ah0);
-                float2 f23 = __half22float2(ah2);
-                sa += (f01.x + f01.y) + (f23.x + f23.y);
+                const half2 ah0 = r0_ok ? A2[a_row0 + a_col] : hzero;
+                const half2 ah2 = r0_ok ? A2[a_row0 + a_col + 4] : hzero;
+                if constexpr (!RAW_MUL1)
+                {
+                    a01[0] = ah0; a01[1] = hzero;
+                    a23[0] = ah2; a23[1] = hzero;
+                }
+                else
+                {
+                    float2 f01 = __half22float2(ah0);
+                    float2 f23 = __half22float2(ah2);
+                    sa += (f01.x + f01.y) + (f23.x + f23.y);
+                }
+                au0 = *reinterpret_cast<const uint32_t*>(&ah0);
+                au2 = *reinterpret_cast<const uint32_t*>(&ah2);
             }
-            const uint32_t au0 = *reinterpret_cast<const uint32_t*>(&ah0);
-            const uint32_t au2 = *reinterpret_cast<const uint32_t*>(&ah2);
 
             #pragma unroll
             for (int t = 0; t < WNT_; ++t)
@@ -560,6 +621,49 @@ __device__ __forceinline__ void gemv_tile
 #if !defined(USE_ROCM) && !EXL3_SM75
                     mma_ab_f32_r8(au0, au2, f0, acc0[t][0]);
                     mma_ab_f32_r8(au0, au2, f1, acc0[t][1]);
+#endif
+                }
+                else if constexpr (EXL3_SM60)
+                {
+#if EXL3_SM60
+                    if (direct)
+                    {
+                        ch[t][0][0] = __hfma2(x23, f0[1], __hfma2(x01, f0[0], ch[t][0][0]));
+                        ch[t][1][0] = __hfma2(x23, f1[1], __hfma2(x01, f1[0], ch[t][1][0]));
+                    }
+                    else if (trans)
+                    {
+                        // Column lane / 4 of each n8 fragment lives in this lane's quad (lane 4n + j: k = 2j, 2j + 1 in
+                        // [0], 2j + 8, 2j + 9 in [1]); chain order of exl3_mma_m16n8k16_f16_pregathered
+                        const int qb = lane & ~3;
+                        #pragma unroll
+                        for (int f = 0; f < 2; ++f)
+                        {
+                            const FragB& fr = f ? f1 : f0;
+                            const uint32_t e0 = *reinterpret_cast<const uint32_t*>(&fr.elems[0]);
+                            const uint32_t e1 = *reinterpret_cast<const uint32_t*>(&fr.elems[1]);
+                            half2 dd = hzero;
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                            {
+                                const uint32_t u = __shfl_sync(0xffffffffu, e0, qb + j);
+                                dd = __hfma2(a_rows[0][j], *reinterpret_cast<const half2*>(&u), dd);
+                            }
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                            {
+                                const uint32_t u = __shfl_sync(0xffffffffu, e1, qb + j);
+                                dd = __hfma2(a_rows[0][4 + j], *reinterpret_cast<const half2*>(&u), dd);
+                            }
+                            const half s = __hadd(__low2half(dd), __high2half(dd));
+                            ch[t][f][0] = __hadd2(ch[t][f][0], __halves2half2(s, __ushort_as_half(0)));
+                        }
+                    }
+                    else
+                    {
+                        exl3_mma_m16n8k16_f16_with_a(a_rows, f0, ch[t][0]);
+                        exl3_mma_m16n8k16_f16_with_a(a_rows, f1, ch[t][1]);
+                    }
 #endif
                 }
                 else
@@ -608,7 +712,36 @@ __device__ __forceinline__ void gemv_tile
 
     // Cross-warp reduction over the k splits. Lane l holds row l/4, cols
     // tile*16 + frag*8 + 2*(l%4) (+1)
-    if (r0_ok)
+    if (direct)
+    {
+        // Each quad holds partial sums of column g (even / odd k in x / y): reduce over t, one lane stores
+        float* red = sh_red + (wk * ROWS) * TCOLS + wn * WCOLS;
+        #pragma unroll
+        for (int t = 0; t < WNT_; ++t)
+            #pragma unroll
+            for (int f = 0; f < 2; ++f)
+            {
+                float s = acc0[t][f].x + acc0[t][f].y;
+                s += __shfl_xor_sync(0xffffffffu, s, 1);
+                s += __shfl_xor_sync(0xffffffffu, s, 2);
+                if ((lane & 3) == 0)
+                    red[t * 16 + f * 8 + (lane >> 2)] = s;
+            }
+    }
+    else if (trans)
+    {
+        // Lane holds row lane % 4, column t * 16 + f * 8 + lane / 4
+        if (rt_ok)
+        {
+            float* red = sh_red + (wk * ROWS + rt) * TCOLS + wn * WCOLS;
+            #pragma unroll
+            for (int t = 0; t < WNT_; ++t)
+                #pragma unroll
+                for (int f = 0; f < 2; ++f)
+                    red[t * 16 + f * 8 + (lane >> 2)] = acc0[t][f].x;
+        }
+    }
+    else if (r0_ok)
     {
         const int c0 = 2 * (lane & 3);
         float* red = sh_red + (wk * ROWS + r0) * TCOLS + wn * WCOLS;
@@ -688,10 +821,10 @@ __device__ __forceinline__ void write_empty_row_chunk(const MoeCoopParams& p, in
             gv = 1.0f / (1.0f + __expf(-dot));
         }
         const float* sh = p.sh_out + (size_t) row * p.H + col;
-        if (col + 0 < p.H) o0 = gv * sh[0];
-        if (col + 1 < p.H) o1 = gv * sh[1];
-        if (col + 2 < p.H) o2 = gv * sh[2];
-        if (col + 3 < p.H) o3 = gv * sh[3];
+        if (col + 0 < p.H) o0 = gv * __ldcg(sh + 0);
+        if (col + 1 < p.H) o1 = gv * __ldcg(sh + 1);
+        if (col + 2 < p.H) o2 = gv * __ldcg(sh + 2);
+        if (col + 3 < p.H) o3 = gv * __ldcg(sh + 3);
     }
     float* dst = p.out + (size_t) row * p.out_stride + col;
     if (col + 3 < p.H_out)
@@ -722,6 +855,18 @@ __device__ __forceinline__ void write_empty_rows_grid(const MoeCoopParams& p, in
     }
 }
 
+// Every empty token row of the call, one block (dual kernel, after the shared down stage)
+__device__ __forceinline__ void write_empty_rows(const MoeCoopParams& p)
+{
+    if (p.dbg & 2) return;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    for (int row = 0; row < p.bsz; ++row)
+        if (token_is_empty(p, row))
+            for (int oc = warp; oc < p.Ho / 128; oc += tile_warps<true>())
+                write_empty_row_chunk(p, row, oc, lane);
+}
+
 // Input rotation of one 128-chunk of a slot's x row: zero-padded from H to Hi, * suh, Hadamard
 __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, const half* suh, int c, half* dst, int lane)
 {
@@ -745,8 +890,8 @@ __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, co
 // Rotation pre-kernel (bsz > 1): warp per (slot, chunk, projection) into had_g / had_u
 
 #ifdef EXL3_MOE_COOP_DEFINE_ROT
-__global__ __launch_bounds__(THREADS)
-void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+__device__ __forceinline__
+void moe_coop_rot_body(const MoeCoopParams& p, const int bidx)
 {
     __shared__ int16_t sh_order[MAX_SLOTS];
     __shared__ int16_t sh_local[MAX_SLOTS];
@@ -757,8 +902,8 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
     const int nproj = p.gated ? 2 : 1;
     const int chunks = p.Hi / 128;
     const int slots = p.bsz * p.topk;
-    if (blockIdx.x == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
-    const int item = blockIdx.x * (THREADS / 32) + warp;
+    if (bidx == 0) build_runs(p, sh_order, sh_local, sh_scan, sh_res);
+    const int item = bidx * (THREADS / 32) + warp;
     if (item >= slots * chunks * nproj) return;
     const int s = item / (chunks * nproj);
     const int rem = item % (chunks * nproj);
@@ -770,40 +915,66 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
     rotate_chunk(p, si.row, suh, c, dst, lane);
 }
+
+__global__ __launch_bounds__(THREADS)
+void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
+{
+    moe_coop_rot_body(p, blockIdx.x);
+}
+
+// Both rotation pre-kernels of a (shared, routed) pair in one launch (EXL3_MOE_ROT_PAIR): blocks below
+// grid_first take the first parameter set, the rest the second; the same warps do the same work
+__global__ __launch_bounds__(THREADS)
+void exl3_moe_coop_rot2_kernel(const MoeCoopParams p0, const MoeCoopParams p1, const int grid_first)
+{
+    if ((int) blockIdx.x < grid_first) moe_coop_rot_body(p0, blockIdx.x);
+    else moe_coop_rot_body(p1, blockIdx.x - grid_first);
+}
 #else
 __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
+__global__ void exl3_moe_coop_rot2_kernel(const MoeCoopParams p0, const MoeCoopParams p1, const int grid_first);
 #endif
 
-// ---------------------------------------------------------------------------------------------
-// Kernel A: gate/up GEMV per (expert run, group, projection) with the chunk epilogue (rotation,
-// bias, activation, down-input rotation) by the last arrival per (slot, chunk)
+// Static shared memory of one work item (an A or B block's worth of work)
+struct ItemShared
+{
+    int flag;
+    int n_active;
+    float gate;
+    int ticket;
+    int res[4];
+    int rows[ROWS];
+};
 
-template <int bits, int cb, bool WIDE, bool HALF = false>
-__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
-void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+__device__ __forceinline__ int ld_volatile_s32(const int* ptr)
+{
+    return *((const volatile int*) ptr);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage A item: gate/up GEMV per (expert run, group, projection) with the chunk epilogue
+// (rotation, bias, activation, down-input rotation) by the last arrival per (slot, chunk).
+// FUSED (persistent kernel): the last arrival also counts the chunk into the slot's ready counter
+
+template <int bits, int cb, bool WIDE, bool HALF, bool FUSED>
+__device__ __forceinline__ void a_item(const MoeCoopParams& p, const int item, uint32_t* smem_dyn, ItemShared& ss)
 {
     constexpr int WARPS = tile_warps<WIDE>();
     constexpr int NTHR = tile_threads<WIDE>();
     constexpr int TCOLS = tile_cols<WIDE>();
     constexpr int GPC = tile_gpc<WIDE>();
     static_assert(tile_cpb<WIDE>() == 1, "expected 1 chunk per block");
-    extern __shared__ uint32_t smem_dyn[];
     half* sh_A = p.a_global ? nullptr : (half*) smem_dyn;
     float* sh_red = (float*) (smem_dyn + (p.a_global ? 0 : p.Hi / 2));
-    __shared__ int sh_last[ROWS];
-    __shared__ int sh_res[4];
-    __shared__ int sh_rows[ROWS];
+    __shared__ int sh_last_a[ROWS];
+    int* sh_res = ss.res;
+    int* sh_rows = ss.rows;
 
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int nproj = p.gated ? 2 : 1;
     const int ng = p.I / TCOLS;
 
-    // Reset the down stage's counters for this call (its previous use finished in stream order)
-    for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * NTHR)
-        p.ctr_b[i] = 0;
-
-    const int item = blockIdx.x;
     const bool is_gate = p.gated && (item % nproj) == 0;
     const int rem = item / nproj;
     const int ks = rem % p.ksplit_a;                 // split-k index: partial output rows
@@ -842,7 +1013,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
         // Partial output rows of split ks live at slot + ks * slots (ksplit * slots <= slots_max)
         const size_t part = (size_t) ks * (p.bsz * p.topk) * p.I * (p.gu_f32 ? 4 : 2);
         void* C = (void*) (((char*) (is_gate ? p.gu_g : p.gu_u)) + part);
-        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red);
+        gemv_tile<bits, cb, WIDE, HALF>(B32, A2, a_stride2, sh_rows, nrows, C, p.I, p.gu_f32, k_begin, k_end, p.I / 16, group, sh_red, p.m34);
     }
 
     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, then warps 0..nrows-1
@@ -854,53 +1025,76 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
     {
         const int s = sh_rows[threadIdx.x];
         const int expected = GPC * nproj * p.ksplit_a;
-        sh_last[threadIdx.x] = (atomicAdd(p.ctr_a + (size_t) s * (p.I / 128) + chunk, 1) == expected - 1) ? 1 : 0;
+        sh_last_a[threadIdx.x] = (atomicAdd(p.ctr_a + (size_t) s * (p.I / 128) + chunk, 1) == expected - 1) ? 1 : 0;
     }
     __syncthreads();
-    if (!(p.dbg & 1) && warp < nrows && sh_last[warp])
+    if ((FUSED || !(p.dbg & 1)) && warp < nrows && sh_last_a[warp])
     {
         __threadfence();
         const int s = sh_rows[warp];
-        const int col = chunk * 128 + lane * 4;
-        const size_t off = (size_t) s * p.I + col;
-        const size_t pstride = (size_t) (p.bsz * p.topk) * p.I;
-
-        // Sum of the split-k partials (fixed order)
-        auto load_sum = [&] (const void* buf, float& v0, float& v1, float& v2, float& v3)
+        if (!FUSED || !(p.dbg & 1))
         {
-            v0 = v1 = v2 = v3 = 0.0f;
-            for (int q = 0; q < p.ksplit_a; ++q)
+            const int col = chunk * 128 + lane * 4;
+            const size_t off = (size_t) s * p.I + col;
+            const size_t pstride = (size_t) (p.bsz * p.topk) * p.I;
+
+            // Sum of the split-k partials (fixed order)
+            auto load_sum = [&] (const void* buf, float& v0, float& v1, float& v2, float& v3)
             {
-                float t0, t1, t2, t3;
-                if (p.gu_f32) load_f4_cg(((const float*) buf) + q * pstride + off, t0, t1, t2, t3);
-                else          load_h4_cg(((const half*) buf) + q * pstride + off, t0, t1, t2, t3);
-                v0 += t0; v1 += t1; v2 += t2; v3 += t3;
+                v0 = v1 = v2 = v3 = 0.0f;
+                for (int q = 0; q < p.ksplit_a; ++q)
+                {
+                    float t0, t1, t2, t3;
+                    if (p.gu_f32) load_f4_cg(((const float*) buf) + q * pstride + off, t0, t1, t2, t3);
+                    else          load_h4_cg(((const half*) buf) + q * pstride + off, t0, t1, t2, t3);
+                    v0 += t0; v1 += t1; v2 += t2; v3 += t3;
+                }
+            };
+            float u0, u1, u2, u3;
+            load_sum(p.gu_u, u0, u1, u2, u3);
+            had128(u0, u1, u2, u3, lane);
+            scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
+            if (p.u_bias) add_h4(((const half*) p.u_bias[local]) + col, u0, u1, u2, u3);
+
+            float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
+            if (p.gated)
+            {
+                load_sum(p.gu_g, g0, g1, g2, g3);
+                had128(g0, g1, g2, g3, lane);
+                scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
+                if (p.g_bias) add_h4(((const half*) p.g_bias[local]) + col, g0, g1, g2, g3);
             }
-        };
-        float u0, u1, u2, u3;
-        load_sum(p.gu_u, u0, u1, u2, u3);
-        had128(u0, u1, u2, u3, lane);
-        scale_h4(((const half*) p.u_svh[local]) + col, u0, u1, u2, u3);
-        if (p.u_bias) add_h4(((const half*) p.u_bias[local]) + col, u0, u1, u2, u3);
 
-        float g0 = u0, g1 = u1, g2 = u2, g3 = u3;
-        if (p.gated)
-        {
-            load_sum(p.gu_g, g0, g1, g2, g3);
-            had128(g0, g1, g2, g3, lane);
-            scale_h4(((const half*) p.g_svh[local]) + col, g0, g1, g2, g3);
-            if (p.g_bias) add_h4(((const half*) p.g_bias[local]) + col, g0, g1, g2, g3);
+            float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
+            float a1 = act_gate(p.act, p.gated, g1, u1, p.act_limit, p.act_limit2);
+            float a2 = act_gate(p.act, p.gated, g2, u2, p.act_limit, p.act_limit2);
+            float a3 = act_gate(p.act, p.gated, g3, u3, p.act_limit, p.act_limit2);
+
+            scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
+            had128(a0, a1, a2, a3, lane);
+            store_h4(p.act_out + off, a0, a1, a2, a3);
         }
-
-        float a0 = act_gate(p.act, p.gated, g0, u0, p.act_limit, p.act_limit2);
-        float a1 = act_gate(p.act, p.gated, g1, u1, p.act_limit, p.act_limit2);
-        float a2 = act_gate(p.act, p.gated, g2, u2, p.act_limit, p.act_limit2);
-        float a3 = act_gate(p.act, p.gated, g3, u3, p.act_limit, p.act_limit2);
-
-        scale_h4(((const half*) p.d_suh[local]) + col, a0, a1, a2, a3);
-        had128(a0, a1, a2, a3, lane);
-        store_h4(p.act_out + off, a0, a1, a2, a3);
+        if constexpr (FUSED)
+        {
+            __threadfence();
+            if (lane == 0) atomicAdd(p.f_ready + s, 1);
+        }
     }
+}
+
+template <int bits, int cb, bool WIDE, bool HALF = false>
+__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
+void exl3_moe_coop_a_kernel(const MoeCoopParams p)
+{
+    constexpr int NTHR = tile_threads<WIDE>();
+    extern __shared__ uint32_t smem_dyn[];
+    __shared__ ItemShared ss;
+
+    // Reset the down stage's counters for this call (its previous use finished in stream order)
+    for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_b_len; i += gridDim.x * NTHR)
+        p.ctr_b[i] = 0;
+
+    a_item<bits, cb, WIDE, HALF, false>(p, blockIdx.x, smem_dyn, ss);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -908,9 +1102,8 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
 // token's slots (rotation * svh, down bias, routing weight) in a fixed order, merges the shared
 // expert and stores the trimmed row
 
-template <int bits, int cb, bool WIDE, bool HALF = false>
-__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
-void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+template <int bits, int cb, bool WIDE, bool HALF, bool FUSED>
+__device__ __forceinline__ void b_item(const MoeCoopParams& p, const int item, uint32_t* smem_dyn, ItemShared& ss)
 {
     constexpr int WARPS = tile_warps<WIDE>();
     constexpr int NTHR = tile_threads<WIDE>();
@@ -918,31 +1111,34 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
     constexpr int GPC = tile_gpc<WIDE>();
     static_assert(tile_cpb<WIDE>() == 1, "expected 1 chunk per block");
     static_assert(WARPS * 128 * 4 <= smem_red_bytes(), "sh_part exceeds sh_red");
-    extern __shared__ uint32_t smem_dyn[];
     float* sh_red = (float*) smem_dyn;
     float* sh_part = (float*) smem_dyn;             // disjoint lifetime from sh_red (used after gemv_tile)
     __shared__ int sh_last[ROWS];
-    __shared__ float sh_gate;
-    __shared__ int sh_res[4];
-    __shared__ int sh_rows[ROWS];
+    float& sh_gate = ss.gate;
+    int* sh_res = ss.res;
+    int* sh_rows = ss.rows;
 
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int ng = p.Ho / TCOLS;
-
-    // Reset the gate/up stage's counters for the next call
-    for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * NTHR)
-        p.ctr_a[i] = 0;
-
-    write_empty_rows_grid(p, WARPS, warp, lane);
-
-    const int item = blockIdx.x;
     const int ks = item % p.ksplit_b;
     const int rem = item / p.ksplit_b;
     const int run_idx = rem / ng;
     const int group = rem % ng;
     int nrows = 0;
     if (!read_run(p, run_idx, sh_rows, nrows, sh_res)) return;
+    if constexpr (FUSED)
+    {
+        // Persistent kernel: wait until every chunk of the run's activations is stored. The A items
+        // they depend on precede this item in the queue, so they are held by running blocks
+        if (threadIdx.x < nrows)
+        {
+            const int* rdy = p.f_ready + sh_rows[threadIdx.x];
+            while (ld_volatile_s32(rdy) < p.I / 128) {}
+        }
+        __threadfence();
+        __syncthreads();
+    }
     const int local = slot_info(p, sh_rows[0]).local;
     const int kslices_all = p.I / 16;
     const int k_begin = kslices_all * ks / p.ksplit_b;
@@ -952,7 +1148,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
         const uint32_t* B32 = (const uint32_t*) p.d_trellis[local];
         float* C = p.d_out + (size_t) ks * (p.bsz * p.topk) * p.Ho;
         gemv_tile<bits, cb, WIDE, HALF>(B32, (const half2*) p.act_out, (size_t) p.I / 2, sh_rows, nrows, C, p.Ho, true,
-                                  k_begin, k_end, p.Ho / 16, group, sh_red);
+                                  k_begin, k_end, p.Ho / 16, group, sh_red, p.m34);
     }
 
     // Batched arrival across all nrows slots: one fence + parallel atomicAdd, immediate exit if
@@ -980,6 +1176,16 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
     {
         if (!sh_last[r]) continue;
         const int row = sh_rows[r] / p.topk;
+        if constexpr (FUSED)
+        {
+            // Dual kernel: the shared expert's output (merged below) comes from earlier queue items
+            if (p.f_sh_wait)
+            {
+                if (threadIdx.x == 0) while (ld_volatile_s32(p.f_sh_done) < p.f_sh_wait) {}
+                __syncthreads();
+                __threadfence();
+            }
+        }
 
         // Shared-expert gate: sigmoid(x_row . w), fp32 across the block
         if (p.sh_gate_w)
@@ -1045,10 +1251,10 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
             {
                 const float gv = p.sh_gate_w ? sh_gate : 1.0f;
                 const float* sh = p.sh_out + (size_t) row * p.H + col;
-                if (col + 0 < p.H) o0 += gv * sh[0];
-                if (col + 1 < p.H) o1 += gv * sh[1];
-                if (col + 2 < p.H) o2 += gv * sh[2];
-                if (col + 3 < p.H) o3 += gv * sh[3];
+                if (col + 0 < p.H) o0 += gv * __ldcg(sh + 0);
+                if (col + 1 < p.H) o1 += gv * __ldcg(sh + 1);
+                if (col + 2 < p.H) o2 += gv * __ldcg(sh + 2);
+                if (col + 3 < p.H) o3 += gv * __ldcg(sh + 3);
             }
 
             float* dst = p.out + (size_t) row * p.out_stride + col;
@@ -1062,6 +1268,131 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
             }
         }
         __syncthreads();
+    }
+}
+
+template <int bits, int cb, bool WIDE, bool HALF = false>
+__global__ __launch_bounds__(tile_threads<WIDE>(), tile_min_blocks<WIDE>())
+void exl3_moe_coop_b_kernel(const MoeCoopParams p)
+{
+    constexpr int WARPS = tile_warps<WIDE>();
+    constexpr int NTHR = tile_threads<WIDE>();
+    extern __shared__ uint32_t smem_dyn[];
+    __shared__ ItemShared ss;
+
+    // Reset the gate/up stage's counters for the next call
+    for (int i = blockIdx.x * NTHR + threadIdx.x; i < p.ctr_a_len; i += gridDim.x * NTHR)
+        p.ctr_a[i] = 0;
+
+    write_empty_rows_grid(p, WARPS, threadIdx.x / 32, threadIdx.x % 32);
+
+    b_item<bits, cb, WIDE, HALF, false>(p, blockIdx.x, smem_dyn, ss);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistent kernel (EXL3_MOE_COOP_FUSED): a grid of resident blocks pulls work items from an
+// atomic queue, every A item (in the A kernel's block order) before every B item, so the down
+// GEMVs of slots whose activations are complete fill the gate/up tail instead of waiting for a
+// second launch. Items are the two-launch path's blocks unchanged (same tiles, k-split and
+// reduction order), so the result is bit-identical to it. The last block out resets the queue
+// and the ready counters; the completion counters are reset by their last arrivals
+
+template <int bits, int cb, bool HALF = false>
+__global__ __launch_bounds__(tile_threads<true>())
+void exl3_moe_coop_f_kernel(const MoeCoopParams p)
+{
+    constexpr int NTHR = tile_threads<true>();
+    extern __shared__ uint32_t smem_dyn[];
+    __shared__ ItemShared ss;
+    write_empty_rows_grid(p, tile_warps<true>(), threadIdx.x / 32, threadIdx.x % 32);
+    const int n_items = p.f_items_a + p.f_items_b;
+    while (true)
+    {
+        if (threadIdx.x == 0) ss.ticket = atomicAdd(p.f_queue, 1);
+        __syncthreads();
+        const int t = ss.ticket;
+        __syncthreads();
+        if (t >= n_items) break;
+        if (t < p.f_items_a) a_item<bits, cb, true, HALF, true>(p, t, smem_dyn, ss);
+        else                 b_item<bits, cb, true, HALF, true>(p, t - p.f_items_a, smem_dyn, ss);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        __threadfence();
+        ss.flag = atomicAdd(p.f_queue + 1, 1) == (int) gridDim.x - 1;
+    }
+    __syncthreads();
+    if (ss.flag)
+    {
+        for (int i = threadIdx.x; i < p.slots_max; i += NTHR) p.f_ready[i] = 0;
+        for (int i = threadIdx.x; i < p.ctr_a_len; i += NTHR) p.ctr_a[i] = 0;
+        for (int i = threadIdx.x; i < p.ctr_b_len; i += NTHR) p.ctr_b[i] = 0;
+        if (threadIdx.x == 0) { p.f_queue[0] = 0; p.f_queue[1] = 0; }
+    }
+}
+
+// Dual persistent kernel: a layer's shared expert (ps, its own widths) and routed experts (p) in
+// one queue, ordered shared A, routed A, shared B, routed B. The shared expert's items fill the
+// device next to the routed gate/up items instead of running alone on a few SMs; the routed down
+// epilogue waits for every shared down item before merging the shared output. Items are again
+// the two-launch blocks unchanged, so the result is bit-identical to the separate launches
+
+// HALF_R: routed experts at a half-integer rate (mul1); the shared expert is always an integer rate
+template <int bitsR, int bitsS, int cb, bool HALF_R = false>
+__global__ __launch_bounds__(tile_threads<true>())
+void exl3_moe_coop_d_kernel(const MoeCoopParams p, const MoeCoopParams ps)
+{
+    constexpr int NTHR = tile_threads<true>();
+    extern __shared__ uint32_t smem_dyn[];
+    __shared__ ItemShared ss;
+    const int n_sa = ps.f_items_a, n_ra = p.f_items_a, n_sb = ps.f_items_b;
+    const int n_items = n_sa + n_ra + n_sb + p.f_items_b;
+    while (true)
+    {
+        if (threadIdx.x == 0) ss.ticket = atomicAdd(p.f_queue, 1);
+        __syncthreads();
+        int t = ss.ticket;
+        __syncthreads();
+        if (t >= n_items) break;
+        if (t < n_sa) { a_item<bitsS, cb, true, false, true>(ps, t, smem_dyn, ss); continue; }
+        t -= n_sa;
+        if (t < n_ra) { a_item<bitsR, cb, true, HALF_R, true>(p, t, smem_dyn, ss); continue; }
+        t -= n_ra;
+        if (t < n_sb)
+        {
+            b_item<bitsS, cb, true, false, true>(ps, t, smem_dyn, ss);
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0) ss.flag = atomicAdd(p.f_sh_done, 1) == n_sb - 1;
+            __syncthreads();
+            if (ss.flag)
+            {
+                // Last shared down item: the shared output is complete, write the empty token rows
+                __threadfence();
+                write_empty_rows(p);
+            }
+            __syncthreads();
+            continue;
+        }
+        t -= n_sb;
+        b_item<bitsR, cb, true, HALF_R, true>(p, t, smem_dyn, ss);
+    }
+    if (threadIdx.x == 0)
+    {
+        __threadfence();
+        ss.flag = atomicAdd(p.f_queue + 1, 1) == (int) gridDim.x - 1;
+    }
+    __syncthreads();
+    if (ss.flag)
+    {
+        for (int i = threadIdx.x; i < p.slots_max; i += NTHR) p.f_ready[i] = 0;
+        for (int i = threadIdx.x; i < ps.slots_max; i += NTHR) ps.f_ready[i] = 0;
+        for (int i = threadIdx.x; i < p.ctr_a_len; i += NTHR) p.ctr_a[i] = 0;
+        for (int i = threadIdx.x; i < p.ctr_b_len; i += NTHR) p.ctr_b[i] = 0;
+        for (int i = threadIdx.x; i < ps.ctr_a_len; i += NTHR) ps.ctr_a[i] = 0;
+        for (int i = threadIdx.x; i < ps.ctr_b_len; i += NTHR) ps.ctr_b[i] = 0;
+        if (threadIdx.x == 0) { p.f_queue[0] = 0; p.f_queue[1] = 0; *p.f_sh_done = 0; }
     }
 }
 

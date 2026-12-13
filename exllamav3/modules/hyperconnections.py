@@ -26,6 +26,10 @@ _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
 # Row slab size for bounding GatedResidual tiled/cuBLAS prefill scratch on long chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
+# Decode row counts (R <= 4, D 2560 / rank 320): ext.gr_mix kernel pair. 1 = gr_*_kernel3 (one stream per
+# dots block from shared memory, bit-identical), 0 = the older gr_*_kernel2 pair, unset = 1 on cc < 8 only
+_gr_mix3 = int(os.environ.get("EXL3_GR_MIX3", "-1"))
+
 # Decode row counts: launch-count folds for the mHC sites (hc_mix_fused, hc_fuse.cuh). apply_ defers its
 # residual update into the next site's mix, and the RMSNorm a block runs after a mix executes inside its
 # finalize. Bit-identical to the unfused launches; EXL3_HC_FOLD selects (per-backend default in util/backend.py)
@@ -809,32 +813,8 @@ class GatedResidual(Module):
                         _warn_hc_pending_mismatch(pend, streams)
                     hc_flush(params)
             M = self.proj_m + 1
-            if cached:
-                ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev)
-                wc = self._ws_cache
-                if wc is not None and wc[0] == ws_key:
-                    dots, post0, post1, mixed = wc[1]
-                else:
-                    dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
-                    if self.use_combine:
-                        post0 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H)
-                        post1 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post_b").view(R, H)
-                    else:
-                        post0 = post1 = None
-                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
-                    self._ws_cache = (ws_key, (dots, post0, post1, mixed))
-                if post0 is None:
-                    post = None
-                elif post_prev is not None and post0.data_ptr() == post_prev.data_ptr():
-                    post = post1
-                else:
-                    post = post0
-            else:
-                dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
-                post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
-                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
             ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
-                       y_prev, post_prev)
+                       y_prev, post_prev, _gr_mix3)
         else:
             sub = _gr_sub_chunk if (_gr_sub_chunk > 0 and R > _gr_sub_chunk) else R
             if self.tiled:

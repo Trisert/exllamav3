@@ -1043,10 +1043,18 @@ __device__ __forceinline__ uint32_t mul1_to_i8_byte(uint32_t w)
     int s = (int) __builtin_amdgcn_sad_u8(prod, 0u, 0u) - 509;
     return (uint32_t) (s >> 2);
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+    uint32_t prod = w * 0x83DCD12Du;
+    uint32_t sum;
+    asm ("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(sum) : "r"(prod), "r"(0), "r"(0));
+    int s = (int) sum - 509;
+    return (uint32_t) (s >> 2);
+#else
     uint32_t prod = w * 0x83DCD12Du;
     int s;
     asm ("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(s) : "r"(prod), "r"(0x01010101u), "r"(-509));
     return (uint32_t) (s >> 2);
+#endif
 #endif
 }
 

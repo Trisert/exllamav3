@@ -76,7 +76,11 @@ constexpr float    K_RESID = -0.0018157958984375f;  // __ushort_as_half(0xc931) 
 __device__ __forceinline__ uint32_t dp4a_uu(uint32_t a, uint32_t b, uint32_t c)
 {
     uint32_t d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && !defined(USE_ROCM)
     asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+#else
+    d = __dp4a(a, b, c);
+#endif
     return d;
 }
 

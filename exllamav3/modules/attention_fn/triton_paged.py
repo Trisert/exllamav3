@@ -9,7 +9,7 @@ import triton.language as tl
 
 from .common import AttnArgs, get_non_causal_span_arglist
 from .smem import pick_config, shared_bytes, tile_ladder, halving_ladder, device_capability
-from ...util.backend import ROCM, gfx_arch, attn_decode_config
+from ...util.backend import ROCM, gfx_arch, attn_decode_config, attn_live_split
 from ...util.tensor import g_tensor_cache
 
 _HAS_GATHER = hasattr(tl, "gather")
@@ -100,25 +100,26 @@ def _paged_kv_update_rows_kernel(
 def _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, bsz, kv_append_len,
                      n_kv_heads, page_size, head_dim):
     """Append kv_append_len new tokens per sequence to the paged cache (eager paths)"""
-    if all(t.is_contiguous() for t in (k, v, k_cache, v_cache, block_table)):
-        row = n_kv_heads * head_dim
-        # Tokens per program and warps: gfx1100 prefers smaller token tiles over more warps
-        block_t, warps = (4, 8) if gfx_arch(k.device) == "gfx1100" else (_KV_UPDATE_BLOCK_T, _KV_UPDATE_WARPS)
-        if kv_append_len < block_t:
-            block_t = triton.next_power_of_2(kv_append_len)
-        t_blocks = triton.cdiv(kv_append_len, block_t)
-        _paged_kv_update_rows_kernel[(bsz * t_blocks,)](
-            k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, kv_append_len, t_blocks,
-            row, page_size, block_t, min(1024, triton.next_power_of_2(row)),
-            num_warps=warps,
-        )
-    else:
-        update_block_d = triton.next_power_of_2(head_dim)
-        _paged_kv_update_kernel[(bsz * kv_append_len, n_kv_heads, triton.cdiv(head_dim, update_block_d))](
-            k, v, k_cache, v_cache, block_table, cache_seqlens,
-            num_pages_per_seq, kv_append_len, n_kv_heads, page_size, head_dim, update_block_d,
-            num_warps=2, num_stages=3,
-        )
+    with torch.cuda.device(k.device):
+        if all(t.is_contiguous() for t in (k, v, k_cache, v_cache, block_table)):
+            row = n_kv_heads * head_dim
+            # Tokens per program and warps: gfx1100 prefers smaller token tiles over more warps
+            block_t, warps = (4, 8) if gfx_arch(k.device) == "gfx1100" else (_KV_UPDATE_BLOCK_T, _KV_UPDATE_WARPS)
+            if kv_append_len < block_t:
+                block_t = triton.next_power_of_2(kv_append_len)
+            t_blocks = triton.cdiv(kv_append_len, block_t)
+            _paged_kv_update_rows_kernel[(bsz * t_blocks,)](
+                k, v, k_cache, v_cache, block_table, cache_seqlens, num_pages_per_seq, kv_append_len, t_blocks,
+                row, page_size, block_t, min(1024, triton.next_power_of_2(row)),
+                num_warps=warps,
+            )
+        else:
+            update_block_d = triton.next_power_of_2(head_dim)
+            _paged_kv_update_kernel[(bsz * kv_append_len, n_kv_heads, triton.cdiv(head_dim, update_block_d))](
+                k, v, k_cache, v_cache, block_table, cache_seqlens,
+                num_pages_per_seq, kv_append_len, n_kv_heads, page_size, head_dim, update_block_d,
+                num_warps=2, num_stages=3,
+            )
 
 _KV_UPDATE_BLOCK_T = 8
 _KV_UPDATE_WARPS = 4
@@ -1159,6 +1160,7 @@ def _decode_split_body(
     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
+    LIVE_SPLIT: tl.constexpr = False,   # split the live kv length (from cache_seqlens) instead of the table bound
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1189,6 +1191,12 @@ def _decode_split_body(
         w_span = tl.cdiv(tl.cdiv(total_k_len - w_lo, num_splits), BLOCK_N) * BLOCK_N
         n_start = w_lo + split * w_span
         n_end = tl.minimum(n_start + w_span, total_k_len)
+    elif LIVE_SPLIT:
+        # Spread the live length over all splits (the host-side split_len comes from the padded block-table
+        # bound, which leaves most splits idle and a few walking several tiles at short contexts)
+        l_span = tl.cdiv(tl.cdiv(total_k_len, num_splits), BLOCK_N) * BLOCK_N
+        n_start = split * l_span
+        n_end = tl.minimum(n_start + l_span, total_k_len)
     else:
         n_start = split * split_len
         n_end = tl.minimum(n_start + split_len, total_k_len)
@@ -1414,9 +1422,10 @@ def _paged_attn_decode_split_kernel(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    LIVE_SPLIT: tl.constexpr = False,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, LIVE_SPLIT,
     )
 
 
@@ -1457,6 +1466,7 @@ def _paged_attn_decode_split_kernel_pq(
     HAS_SINKS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    LIVE_SPLIT: tl.constexpr,
     SINK_ROWS: tl.constexpr,
     REL_EXTENT: tl.constexpr,
     D_REL: tl.constexpr,
@@ -1464,7 +1474,7 @@ def _paged_attn_decode_split_kernel_pq(
     T_W: tl.constexpr,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, rel, rel_bank, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, SINK_ROWS, REL_EXTENT, D_REL, D_REL_PAD, T_W, LIVE_SPLIT,
     )
 
 
@@ -1679,6 +1689,7 @@ def paged_attn_triton_decode(
     num_stages: int | None = None,
     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
                                             # then also be per query, (bsz, q_len, q_heads)
+    live_split: bool | None = None,     # None: EXL3_ATTN_LIVE_SPLIT (util/backend.py)
 ) -> torch.Tensor:
     """Flash-decoding paged attention for short queries: the kv sequence is split across
     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
@@ -1750,6 +1761,7 @@ def paged_attn_triton_decode(
     if d_rel > 0 and q_len > 1 and not ROCM:
         # Multi-query factored bias gathers a (BLOCK_ROWS, T_W) fp16 slab: 8 warps / 1 stage avoids spills
         cfg_warps, cfg_stages = 8, 1
+    live_split = attn_live_split(q.device) if live_split is None else live_split
     if num_warps is None:
         num_warps = cfg_warps
     if num_stages is None:
@@ -1794,7 +1806,7 @@ def paged_attn_triton_decode(
             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
             page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right), float(softcap or 0.0),
-            splits == 1, has_sinks, block_rows, block_n,
+            splits == 1, has_sinks, block_rows, block_n, live_split and splits > 1,
         ) + ((sink_rows, rel_extent, d_rel, d_rel_pad, t_w) if per_query else ())
         return args, splits, partial_o, partial_ml
 
@@ -2939,6 +2951,17 @@ def _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks):
     )
 
 
+def _swa_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks):
+    """Sliding-window (left window, causal) chunks on the same dense-window SDPA path: chunked SDPA over each q
+    chunk's key band [first query - window_left, last query] with a banded mask (fa75 stays plain-causal only).
+    On sm_60 / sm_75 the Triton prefill kernel has no tensor-core path and ran LFM3's 256-token windows at
+    ~0.13 TFLOPS. EXL3_SDPA_SWA=0 keeps the Triton kernel (read per call)"""
+    return (
+        q_len > 8 and window_left >= 0 and window_right <= 0 and not softcap and not has_sinks and
+        q.dtype == torch.float16 and _sdpa_prefill(q.device) and os.environ.get("EXL3_SDPA_SWA", "1") != "0"
+    )
+
+
 def paged_attn_triton_prefill(
     q: torch.Tensor,
     k: torch.Tensor | None,
@@ -3189,17 +3212,18 @@ def paged_attn_triton_prefill(
     # kernel is kept for what the staging pass left out (short chunks below its threshold, non-causal).
     # Sliced staging only reaches SDPA through the fa75 sub-path below: SDPA exposes no lse, so a sliced
     # window cannot merge through it, while fa75 writes the unnormalized (o, m, l) the combine needs
+    swa = _swa_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks)
     if (
         staging_slices is None and
         qc is None and k_cache is not None and new_kv_mode == 0 and causal and
-        _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks)
+        (swa or _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks))
     ):
         from .torch import sdpa_prefill_paged
         if k is not None and kv_append_len:
             _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, block_table.shape[1], bsz,
                              kv_append_len, n_kv_heads, page_size, head_dim)
         return sdpa_prefill_paged(q, k_cache, v_cache, block_table, cache_seqlens, kv_append_len, causal,
-                                  softmax_scale, out)
+                                  softmax_scale, out, window_left = window_left if swa else -1)
 
     # Tile configs by head_dim, sized for ~100 KB of smem. Four warps over a 64-row tile keep
     # each warp on whole 16-row MMA tiles; eight warps split the rows below that granularity

@@ -131,6 +131,18 @@ Set to `0` to run every prefill mix through the deterministic tiled kernel and t
 residual update in its own launch. Tensor-parallel ranks take the deterministic path whatever the
 setting.
 
+### `EXL3_GR_MIX3` (default: on for compute capability < 8, off elsewhere; CUDA only)
+
+Kernel pair of the decode-sized gated-residual mix (`ext.gr_mix`, 1 to 4 rows, the Qwen3.8 shape
+D = 2560, rank 320). `1` runs `gr_dots_kernel3` / `gr_finalize_kernel3` (`hc_gr_decode3.cuh`): one
+stream per dots block, its rows held in shared memory, one fn row per warp, and a finalize that
+issues all its loads before the dots-dependent prologue and spreads the epilogue over the lanes.
+`0` runs the older `gr_dots_kernel2` / `gr_finalize_kernel2` pair. The outputs are bit-identical
+(same per-lane chunks, FMA order and reduction trees; `tests/kernels/hyperconnections/test_gr_mix_decode.py`).
+Unset picks `1` on Pascal and Turing, where it was measured (13 MB per site at 2 rows: P100 54-70 ->
+39 us, RTX 2060 80-100 -> 54 us), and keeps the older pair on sm_80+. Other shapes and row counts
+ignore the switch.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
@@ -276,7 +288,7 @@ Defaults to auto-sizing (at least `16384` tokens, capped at `65536` and the cach
 configured batch size and speculative draft length. Set to `0` to disable the VRAM hot cache and
 read offloaded QSA K/V planes directly over PCIe.
 
-### `EXL3_SDPA_PREFILL` (default: on for sm_75, off elsewhere)
+### `EXL3_SDPA_PREFILL` (default: on for sm_75 and sm_60, off elsewhere)
 
 Prefill chunks (more than 8 query rows, causal, no sliding window, softcap or sinks) attend over a
 dense fp16 copy of their window instead of running the Triton paged prefill kernel: the staged
@@ -286,13 +298,144 @@ cutlass kernel refuses `enable_gqa`). Triton emits no tensor-core instructions f
 Triton kernel runs on scalar FMA there and prefill time grows steeply with context; the SDPA
 kernel keeps Turing's HMMA units busy. Decode and draft verification stay on the Triton kernels.
 `1` forces the path on any CUDA device (it is exact, so this is a testing switch), `0` forces it
-off on Turing.
+off on Turing. On sm_60 it is on because the Triton prefill kernel hits an illegal memory access
+there; head_dim 256 then runs `fa60` (below), other head sizes SDPA.
+
+### `EXL3_SDPA_SWA` (default: `1`)
+
+Extends the path above to causal sliding-window layers (left window, no softcap or sinks): each SDPA q chunk attends
+over its key band [first query - window, last query] with a banded mask instead of running the Triton prefill
+kernel, which has no tensor-core path on sm_60 / sm_75 (LFM3's 256-token windows ran at ~0.13 TFLOPS, 29 % of a
+4096-token prefill on the P100). LFM3-1.7B 8.0bpw prefill: P100 2407 -> 3163 t/s at 4096 tokens (1873 -> 2275 at
+16k), RTX 2060 4075 -> 6628 (3557 -> 5399). Matches the Triton kernel to 2e-3
+(`tests/kernels/attention/test_prefill_sdpa_window.py`); prefill ppl +0.007 % / +0.016 %. Read per call; `0` keeps
+the Triton kernel for windowed layers.
 
 ### `EXL3_FA75` (default: on for sm_75, off elsewhere)
 
 On the path above, head_dim 256 attention runs the `fa75` kernel (`exllamav3_ext/turing/fa75.cu`,
 `mma.sync.m16n8k8`) instead of SDPA, whose cutlass kernel handles 256-wide heads at a fraction of
 its 128-wide rate. Plain PTX for sm_75 and later; `1` forces it on any CUDA device.
+
+### `EXL3_FA60` (default: on for sm_60, off elsewhere)
+
+On the path above, head_dim 256 attention runs the `fa60` kernel (`exllamav3_ext/pascal/fa60.cu`)
+instead of SDPA when `EXL3_FA75` does not apply. PyTorch's memory-efficient SDPA runs a SIMT fp32
+cutlass kernel on Pascal (`fmha_cutlassF_f16_aligned_32x128_gmem_sm50`, 3.3-3.5 TFLOPS on the P100
+at ~1190 MHz); fa60 is a flash-attention forward on HFMA2 (Q K^T from 8-term fp16 partials summed in
+fp32, fp32 online softmax, P V from 16-key fp16 partials into fp32 O) at 7.2-7.3 TFLOPS: 2.15-2.45x
+on a 2048-row chunk over 2048-30000 keys, both for 24/4 and 16/2 heads. Its output error on real
+Qwen3.6-27B activations is 3-12x SDPA's (max abs 1.4e-2..7.4e-2 on outputs up to |45|, SDPA 2e-3..2e-2);
+the model-level KL against SDPA is ~1e-3, below the 0.8e-3..5.4e-3 between the fp16 and the `-cq 4`
+cache. The switch is read per call. `1` forces it on any CUDA device (it is HFMA2 / fp32 SIMT code and
+runs from sm_60 up), `0` keeps SDPA.
+
+### `EXL3_FA60_HD128` (default: `1`)
+
+fa60 also takes head_dim 128 (where fa75 does not apply): the same kernel templated on the head dim, 4 rows x 8 columns
+per thread in the P V mapping, two blocks per SM. LFM3-1.7B 8.0bpw prefill on the P100 (6 full-attention layers):
+3184 -> 3504 t/s at 4096 tokens, 2807 -> 3346 at 8k, 2294 -> 3074 at 16k; prefill ppl 11.03238 -> 11.03115, needle
+6/6. `tests/kernels/attention/test_fa60.py` covers both head dims. Read per call; `0` keeps SDPA for head_dim 128.
+
+### `EXL3_ATTN_LIVE_SPLIT` (default: `1`)
+
+Flash-decoding split of the paged decode attention (`_paged_attn_decode_split_kernel`, also inside the
+graphed BC attention). By default the host sizes the splits from the block-table bound, and the generator
+pads the table to 16 pages (4096 tokens), so at short contexts a few splits walk several key tiles while
+the rest idle. `1` (default since Nov 3; `0` restores the old split) makes the kernel divide the live length (read from `cache_seqlens` on the device, so
+graph replay stays valid) over the same splits, and on sm_60 / sm_75 uses 16-key tiles. Only the split
+boundaries move; the result equals the bound split up to the reduction order
+(`tests/kernels/attention/test_decode_live_split.py`). Microbenchmark (head_dim 256, 16 q / 2 kv heads,
+q_len 2, 4-bit cache): P100 63 -> 30 us at 500 keys, 98 -> 62 us at 3500; RTX 2060 90 -> 29 us and
+127 -> 83 us.
+
+### `EXL3_ATTN_DECODE_BN` (default: unset)
+
+Key tile of the paged decode attention split kernel (eager and graphed BC paths). Unset: 64 on sm_75 for head_dim <= 128
+(LFM3-1.7B 8.0bpw on the RTX 2060: 130.6 -> 129.4 t/s at depth 512, 118.2 -> 121.5 at 8k, 90.5 -> 101.4 at 32k),
+16 on sm_60 / sm_75 otherwise (on the P100 64 cost 7.5 % at depth 512 for +3.8 % at 32k; head_dim 256 was measured at
+16), the generic size elsewhere. A value pins it for A/B testing. Raising the split target instead (2 -> 8 / 32 x SMs)
+measured neutral on both cards at 32k.
+
+### `EXL3_ATTN_DECODE_WS` (default: unset)
+
+`warps,stages` (e.g. `8,1`) pins the launch shape of the paged decode attention split kernel, overriding the backend
+default (4,2 on CUDA, 8,1 on ROCm, 2,2 on gfx1100 at head_dim <= 128). The QSA sparse split kernel keeps the
+default. For A/B testing: on LFM3-1.7B 8.0bpw no other shape beat 4,2 on the P100 or the RTX 2060 at depth 512 or 32k.
+
+### `EXL3_ATTN_NATIVE` (default: `1`)
+
+CUDA-native split kernel for the graphed decode attention (`exllamav3_ext/attn_decode_native.cu`) in place of the Triton
+`_paged_attn_decode_split_kernel`, where Triton lowers `tl.dot` to scalar FMAs. Same launch sites and partials (the
+Triton combine kernel reduces them); taken for q_len 1, 8-bit K and V cache, head_dim 128, full attention (no window,
+softcap or sinks), GQA group 1 / 2 / 4 / 8. `1`: sm_60 only; `2`: every CUDA device (testing); `0`: Triton. LFM3-1.7B
+8.0bpw on the P100: 141.3 -> 140.6 t/s at depth 512, 129.9 -> 136.2 at 8k, 103.8 -> 123.4 at 32k; greedy oracle
+identical, needle 3/3 at 49k. `tests/kernels/attention/test_decode_native.py`.
+
+### `EXL3_ATTN_NATIVE_WARPS` (default: `8`)
+
+Warps per CTA of the native decode split kernel (4 or 8). 8 measured +2.3 % at 32k on the P100 (LFM3), same at 512.
+
+### `EXL3_ATTN_NATIVE_HF` (default: `1`)
+
+Score loop of the native decode split kernel in HFMA2:
+- q is held as fp16 in shared memory, one LDS.128 per 8 dims and head;
+- key bytes are converted to exact centered half2 with LOP3 | 0x6400 plus one HSUB2;
+- each half accumulator takes 16 products, folded to fp32 per 32-dim scale group;
+- P × V stays fp32.
+
+`0` keeps the fp32 FMA loop.
+
+Measured on the P100, LFM3 8.0bpw, two A/Bs:
+- decode +1.1 % at depth 512, +1.1..1.6 % at 8k, +1.7..2.4 % at 32k;
+- greedy oracle 128/128 identical (max |dlogit| 0.031), decode ppl 9.93979 unchanged.
+
+Read when the kernel is created.
+
+### `EXL3_ATTN_NATIVE_SPLITS` (default: `2`)
+
+Split target of the native decode kernel, in multiples of the SM count (the Triton kernel keeps 2). On the P100 4 gained
+1 % at 32k and lost 0.7 % at 512; 8 lost at every depth.
+
+### `EXL3_HGEMM_HFMA2_K64` (default: unset = per model)
+
+The sm_60 HFMA2 prefill GEMM with 64-element fp16 partials instead of 32 (half the fp16 -> fp32 flushes; rel RMS vs fp32
+8.5e-4 -> 1.2e-3). Unset: only where the model's config asks for it (`prefill_gemm_k64`: LFM3, measured: prefill
++2.7..3.1 % on the P100, prefill ppl 11.03210 -> 11.02903); every other model keeps the 32-element contract. `0` / `1`
+force it off / on for every call. Read once.
+
+### `EXL3_FA60_SWA` (default: `1`)
+
+Sliding-window prefill layers on sm_60 (with `EXL3_SDPA_SWA`): one `fa60_fwd_window` call per sequence (key tiles
+outside each query block's band skipped) instead of the banded chunked SDPA. head_dim 128 under `EXL3_FA60_HD128`, or
+256. Read per call; `0` keeps SDPA. LFM3-1.7B 8.0bpw on the P100: prefill +3.9 % at 512 to +4.9 % at 4k-8k tokens,
+prefill ppl 11.03115 -> 11.03210. `tests/kernels/attention/test_fa60.py`.
+
+### `EXL3_GATED_DOWN` (default: `1`)
+
+At one token, the SwiGLU product (silu(gate) * up) runs inside the down projection's GEMV input stage instead of its
+own kernel (7 / 8 bpw mul1, act_limit 0). Bit-identical. `0` keeps the separate kernel. LFM3-1.7B 8.0bpw on the P100:
++0.6..0.8 % decode, neutral on the RTX 2060.
+
+### `EXL3_NORM_POST_PRE` (default: `1`)
+
+Post-norm models (LFM3): the post-norm residual (`r += norm(y) * w`) and the next sublayer's input norm run as one
+launch (`rms_norm_post_pre`), within a block and across blocks (the MLP post-norm is deferred to the next block).
+Bit-identical to the two launches. `0` keeps them separate. LFM3-1.7B 8.0bpw decode: P100 +2.3 % at depth 512, RTX
+2060 +1.2 %. `tests/kernels/norm/test_rms_norm_post_pre.py`.
+
+### `EXL3_MGEMV` (default: `1`)
+
+Multi-matrix small-m GEMV (`exl3_mgemv_kernel`) for the exl3_mgemm bundles (gate + up, K + V, Q / K / V) at 7 / 8 bpw
+mul1 on Pascal, m = 1..16; the bundles stay fused there instead of running as separate GEMVs. `0` restores the separate
+GEMVs; `2` takes the kernel on every CUDA device (testing). LFM3-1.7B 8.0bpw on the P100: 132.5 -> 141.3 t/s at depth
+512, 122.7 -> 130.1 at 8k, 99.0 -> 103.7 at 32k. `tests/kernels/gemm/test_exl3_mgemv.py`.
+
+### `EXL3_QKV_HEADWISE` (default: `1`)
+
+A headwise fp16 attention gate (LFM3) no longer excludes the sliced Q / K / V bundle: it runs beside it. Only where the
+bundle takes the multi-matrix GEMV (Pascal); on the RTX 2060 the bundle's tile MGEMM lost 4-7 %. `0` keeps such
+modules on the separate projections.
 
 ### `EXL3_QC_PREFILL_NS` (default: `0` = measure)
 
@@ -327,12 +470,84 @@ single-kernel absorbed-form prefill for A/B testing.
 
 QTIP-style small-m fp16 GEMV path, dispatched from the main GEMM entry point when the shape
 heuristic applies. `0` disables, `1` uses the measured heuristic envelope (default), `2` forces
-the path wherever its hard constraints allow (testing).
+the path wherever its hard constraints allow (testing). Covers 2, 3, 4 bpw (and 1.5/2.5/3.5 with
+mul1) everywhere, and 5 and 6 bpw on Pascal only (always through staged tile words; the 6 bpw
+lm_head of the dense Qwen3.5 27B quants went from 16.6 to 3.3 ms per decode step on the P100).
+On Pascal every eligible shape (m <= 8, k and n multiples of 128) takes the GEMV, since the tile
+kernel is far off the memory roofline there. On Turing sm_75 every eligible 2..4 bpw shape takes
+it as well, see `EXL3_GEMV_SM75`.
+
+### `EXL3_GEMV_SM75` (default: `1`)
+
+Turing (sm_75) shape envelope of the GEMV above. On the RTX 2060 the GEMV beat the autotuned tile
+kernel at every measured shape (mul1, K = 2..4, m = 1..8, k and n from 512 to 17408; 1.04-1.70x,
+1.18-1.68x at K = 4), so with `1` every eligible K <= 4 mul1 shape takes it, and same-input mul1
+projections (gate/up, q/k/v, the GatedDeltaNet input projections) are unfused so that each one does
+(mcg and 3INST are unmeasured there and keep the general heuristic). Qwen3.6-27B 4.00bpw decode, the
+2060's 16 layers: 26.8 -> 18.0 ms GPU time per token. `0` keeps the general heuristic (tile kernel
+for most of these shapes) and the fused MGEMM.
+
+### `EXL3_GEMV_PASCAL_K8` (default: `1`)
+
+7 and 8 bpw (mul1, staged tile words) GEMV on Pascal, as on sm_75. Without it every 7/8 bpw projection on the P100
+runs the tile GEMM at ~80-90 GB/s. With it (plus `EXL3_UNFUSE_K8`) LFM3-1.7B 8.0bpw batch-1 decode on the P100 goes from
+51.7 to 126.5 t/s at depth 512 (50.1 -> 117.4 at 8192), greedy output unchanged. `0` restores the tile GEMM.
+
+### `EXL3_UNFUSE_K8` (default: `1`)
+
+7 / 8 bpw mul1 same-input projections are unfused (separate calls instead of the fused MGEMM) where the separate calls
+take the GEMV: on Pascal every bundle (gate/up, q/k/v; needs `EXL3_GEMV_PASCAL_K8`), on sm_75 only the wide ones
+(n >= 4096, i.e. gate/up; the sliced q/k/v bundle stays fused). RTX 2060, LFM3-1.7B 8.0bpw: 117.8 -> 129.3 t/s at
+depth 512. `0` keeps the fused MGEMM.
+
+### `EXL3_GEMV_M34` (default: `1`)
+
+Pascal (sm_60), m = 3..4 rows (MTP verify at `-ndt 2/3`): the GEMV takes MMODE 4, the emulated-MMA arithmetic
+with one output per lane, bit-identical to the MMA path and 10-40% faster. `0` restores the MMA path (MMODE 1).
+Read per call.
+
+### `EXL3_GEMV_M16` (default: `1`)
+
+Pascal/Turing, m = 9..16 rows: the GEMV takes MMODE 5, the MMA path with both row groups of the m16n8k16
+fragments live (the second group costs one more A load per k-slice, one more fold accumulator and 16 instead
+of 8 shared-memory rows; bit-identical by construction to splitting the call into two m <= 8 GEMVs). Without
+it, `m > 8` leaves the GEMV entirely and the dense projections run the tile GEMM, which on sm_60 is several
+times off the roofline at those batches — the difference between -hdt 7 and -hdt 12 paying or not on copy-heavy
+agentic turns. Instances exist for 4/5/6 bpw mul1 only (the dense-projection classes of Qwen3.8-Flash-Next);
+every other width, codebook, half-integer rate and `m > 16` keeps the old fallback. `0` disables. Read per call.
 
 ### `EXL3_GEMV_SMEM` (default: `-1`)
 
 Weight-extraction strategy inside the fp16 GEMV kernel: `-1` picks per bitrate (default), `0`
 forces shuffle extraction, `1` forces shared-memory staging. Testing only.
+
+### `EXL3_HGEMV` (default: on for sm_60 and sm_75, off elsewhere)
+
+Dense fp16 GEMV (`hgemv_f16.cu`) for unquantized linears (`LinearFP16`: projections and lm_head of
+checkpoints that keep them in 16 bits) at 1..4 rows, dispatched from `hgemm`, `BC_LinearFP16` and
+`LinearFP16.forward`. fp32 accumulation, deterministic split-K, N % 8 == 0. cuBLAS ran these shapes
+at 110-330 GB/s on the P100 (gemv2N at m = 1, sgemm at m = 2: 119 GB/s on a 248320-wide lm_head);
+the GEMV reaches 440-490 GB/s on 2048 x 4096..8192 projections and 588 GB/s on the lm_head (a 1 GB
+fp16 read runs at 593 GB/s on this card), and 280-300 GB/s of 317 on the RTX 2060.
+`0` keeps cuBLAS, `1` forces it on any CUDA device.
+
+### `EXL3_HGEMV_GRAPH` (default: `1`)
+
+Split-K scratch of the fp16 GEMV above inside CUDA graph captures. The scratch is kept per (device, stream) and a
+capture stream is new, so before this every split-K call inside a decode graph silently fell back to cuBLAS (the
+LFM3 headwise attention gate, 2048 -> 16: cuBLAS gemv2N ~18 us vs ~7 us on the P100). With `1` a per-device set is
+allocated beside the first eager one and captured launches use it. LFM3-1.7B 8.0bpw on the P100: 126.5-126.8 ->
+127.4-127.6 t/s at depth 512, greedy output unchanged; neutral on the RTX 2060. Also applies to the fused router
+top-k (`EXL3_ROUTER_FUSED`) and other fp16 linears at <= 4 rows inside graphs (not measured on other models). `0`
+restores the cuBLAS fallback inside captures.
+
+### `EXL3_FP16_LINEAR_HFMA2` (default: `1`, sm_60 only)
+
+On sm_60, `LinearFP16` calls with more than 4 rows (prefill) go through `hgemm_recon`, the HFMA2 GEMM of
+the reconstruct path (32-term fp16 partials added into fp32; shapes it does not cover or does not gain
+on fall back to cuBLAS), instead of `torch.matmul`, which runs fp16 GEMMs at the fp32 FMA rate on the P100.
+Ornith-1.5-35B-A3B (all projections 16-bit): prefill 512 / 2048 / 8192 tokens 408 / 672 / 681 -> 420 / 731
+/ 752 t/s, KL against an fp32 reference 1.34e-2 (cuBLAS) vs 1.31e-2. `0` keeps `torch.matmul`.
 
 ### `EXL3_INT8_GEMV` (default: `2`)
 
@@ -544,6 +759,20 @@ Memcpy threads used by the worker's dedicated stager (which packs streamed exper
 into the pinned staging ring, concurrently with the compute pool working the CPU tail). A few
 threads saturate host memcpy bandwidth; raising this mainly helps wide streamed batches on
 models with many small experts (see issue trace on Qwen3.6-35B-A3B).
+
+### `EXL3_MOE_STREAM_T` (default: per-device, bandwidth-scaled from `16`)
+
+### `EXL3_MOE_ASYNC_DMA` (default: `1`)
+
+Issue the streamed-expert weight DMAs and the CPU-tail slot transfers as raw `cudaMemcpyAsync` on the
+current stream instead of torch `Tensor.copy_`. The handoff segment and the pinned arena are
+`cudaHostRegister`'ed shared memory, which torch's `copy_` does not reliably classify as pinned: it
+stages the transfer through a pageable buffer and blocks the host until the DMA completes. On the
+Qwen3.8-Flash-Next prefill that was 13 s of the 21 s main-thread time per 4096-token chunk (2.1 s of
+actual HtoD transfer over a Gen3 x4 link); replacing it raised cold prefill from 188-200 t/s to
+245-262 t/s at 4096 tokens and 240-249 to 274-275 t/s at 8192 tokens. See the progress log for the
+output-identity check on this model.
+`0` restores `copy_` for A/B.
 
 ### `EXL3_MOE_STREAM_T` (default: per-device, bandwidth-scaled from `16`)
 
@@ -763,11 +992,99 @@ unsupported strides/alignment) use cuBLAS regardless. Compute capability 12.x us
 128x128 or 128x64 tiles selected by shape, and a native mixed-precision add when folding
 each 32-term FP16 partial into FP32.
 
+### `EXL3_HGEMM_HFMA2` (default: on for sm_60)
+
+Pascal sm_60 (Tesla P100) counterpart of `EXL3_HGEMM_F16ACC`: no tensor cores, but HFMA2 runs at
+twice the fp32 FMA rate, which cuBLAS only uses with an fp16 compute type. The reconstruct GEMMs
+(the same paths as above) run through an HFMA2 kernel (`hgemm_f16acc.cu`, namespace `hfma2`)
+that keeps 32-term fp16 partials and adds them into fp32 registers, 1.2-2.1x cuBLAS for grids of
+at least 96 64-row blocks; smaller grids keep cuBLAS. `0` keeps cuBLAS everywhere.
+
+### `EXL3_RECON_THRESHOLD_SM60` (default: `64`)
+
+Row count up to which EXL3 linears on sm_60 use the tile GEMM instead of reconstruct + GEMM (the
+other devices keep 144). With the HFMA2 GEMM behind the reconstruct path the emulated-MMA tile
+GEMM loses from about 64 rows on the P100.
+
+### `EXL3_MOE_FUSED_SM60` (default: `1`)
+
+Run MoE prefill on sm_60 through the fused `exl3_moe` kernel (16-row tiles, emulated MMA, experts
+up to `EXL3_MOE_FUSED_ROWS` rows; larger experts take the batched reconstruct tier) instead of
+the per-expert loop. `0` restores the per-expert loop and batched reconstruct tier.
+
 ### `EXL3_MOE_COOP_KSPLIT` (default: unset)
 
 Split-k factor of the fused decode MoE kernels: `n` runs every column chunk as `n` blocks over
 disjoint k ranges whose partial sums the last-arriving block adds. Measured as neutral to harmful
 on every GPU here, so the default is no split. Testing knob only.
+
+### `EXL3_MOE_COOP_FUSED` (default: unset = auto on sm_60 / sm_75)
+
+Persistent single-launch form of the fused decode MoE kernels (`exl3_moe_coop_f_kernel`, and
+`exl3_moe_coop_d_kernel` for a layer with an EXL3 shared expert). A grid of one block per resident
+slot pulls the two-launch path's blocks as work items from an atomic queue (shared gate/up, routed
+gate/up, shared down, routed down); a down item waits on per-slot ready counters that the gate/up
+epilogues set, and the routed down epilogue waits for the shared expert's output. The items are the
+same blocks, so the result is bit-identical to the separate launches (`tests/kernels/moe/test_moe_coop_fused.py`).
+It fixes the wave tails on sm_60, where the coop kernels hold one 512-thread block per SM (107-114
+registers): 64 gate/up blocks on 56 SMs ran as a full wave plus 8 lone blocks, 128 down blocks as 3
+waves, and the shared expert's 16-block launches ran alone on 16 SMs. Auto: on sm_60 and sm_75 when
+the gate/up stage alone fills the device (the 16 + 16 block shared-expert launch on its own got
+slower in the persistent form); needs the counter scratch's tail (`exl3_moe_coop_ctr_len_fused`, the
+module allocates it), gate/up and down at one width and the wide tile. The dual kernel is compiled for
+routed K 2..4 with shared K = K, K + 1, K + 2 (mcg, mul1); other pairs launch the shared expert first,
+as before. `1` forces the persistent kernel wherever it applies (testing), `0` keeps the separate
+launches.
+
+### `EXL3_ROUTER_FUSED` (default: `0`)
+
+`routing_std` (softmax top-k router) at 2..4 rows on the devices where the fp16 GEMV (`EXL3_HGEMV`) is on:
+the router projection and the top-k run as one launch. The hgemv kernel is unchanged (same split, same
+summation order); the block that holds the final logits (the last k-slice block of the single column
+tile, router widths up to 256 experts) runs the `routing_std_topk_kernel` code on them in its epilogue.
+Logits, indices and weights are bit-identical to the two launches (`tests/kernels/routing/test_router_fused.py`).
+Single rows keep `routing_gemv_kernel`. Read per call.
+
+### `EXL3_MOE_ROT_PAIR` (default: `1`)
+
+For the dual persistent MoE launch (shared + routed experts, more than one row, e.g. an MTP verify step):
+the two input-rotation pre-kernels run as one launch, the blocks of the shared expert's rotation first.
+Same per-warp work, bit-identical (`tests/kernels/moe/test_moe_coop_fused.py::test_dual_shared_routed`).
+Read per call.
+
+### `EXL3_MOE_COOP_M34` (default: `1`)
+
+Pascal (sm_60), fused decode MoE: expert runs of 2..4 rows (one expert picked by several tokens of an MTP
+verify step, and the shared expert at m = 2..4) take the one-output-per-lane form of the emulated MMA, as
+`EXL3_GEMV_M34` does for the GEMV. Bit-identical (`tests/kernels/moe/test_moe_coop_m34.py`). `0` restores the
+emulated MMA. Read per call.
+
+### `EXL3_MOE_COOP_DUAL_H` (default: `1`)
+
+Dual persistent MoE launch (shared + routed experts in one queue) also for half-integer routed rates (mul1,
+1.5 / 2.5 bpw routed with a 4..6 bpw shared expert, e.g. Qwen3.8-Flash-Next). Bit-identical to the separate
+launches. `0` keeps the separate shared and routed launches. Read per call.
+
+### `EXL3_MTP_DEFER_CONF` (default: `1`)
+
+Generator, MTP drafting with `-dds` and a one-token draft window: the window can never be cut, so the draft
+confidence is kept on the device and read once after verification (for the calibration labels) instead of a
+blocking readback in the draft step. Same tokens and calibration. The draft ids still come back to the
+host before verification (the embedding lookup needs them), so the gain is small.
+
+### `EXL3_DRAFT_PENALTY` (default: `0`, experimental)
+
+Generator, MTP drafting, one active job, non-TP, full (not sparse) draft head: the sampler's presence / frequency
+penalty (`SS_PresFreqP`, same sustain / decay window, same kernel) is applied to the draft logits before the argmax,
+over the committed sequence plus the tokens drafted so far in the round. Code repeats identifiers; an unpenalized
+draft keeps proposing them and a presence-penalized target (model-card presence 1.5) keeps rejecting them. By
+construction this changes only which token is proposed (verification samples the target with its own sampler), but
+the byte-for-byte check did not confirm it: with the Qwen3.8-27B, card sampling, seed 1234, `-ndt 2`, text from turn 2
+onward differs between `0` and `1`, and so does the text when only the draft window changes with the penalty off
+(`-ndt 3` vs `-ndt 2` diverges at the same byte), so the output depends on the draft/verify row grouping numerically
+(a greedy target, top_k 1 + presence 1.5, also diverges at turn 2). Same-config repeats are identical. Measured gain is
+small: mean draft acceptance 77.9% -> 79.5% (sampled), 77.9% -> 79.2% (greedy), 4 turns (3 code, 1 prose) on a hot P100,
+so it is off by default. `1` enables it. Read per round. Repetition penalty (`SS_RepP`) is not mirrored.
 
 ### `EXL3_MOE_COOP_WIDE` (default: unset)
 
@@ -1121,6 +1438,24 @@ OOM a memory-constrained host. When an auxiliary `scale` table is present, the b
 proportionally between the two tables. Forwarded to the owning rank under tensor parallelism (and
 skipped on the TP coordinator during export, or when `--ngram_ram` / `--ngram_lock` holds the
 table in RAM). Set to `0` to disable explicitly on any platform.
+
+### `EXL3_NGRAM_RAMP` (default: `1`), `EXL3_NGRAM_RAMP_FIRST` (default: one page), `EXL3_NGRAM_RAMP_GROW` (default: `2.0`)
+
+Progressive first prefill chunks for models that stream a row table from disk (PLE n-gram tables): a cold
+prompt's first chunk is the one row gather with nothing to overlap, and its cost is linear in the rows it
+touches (~300 us per cold random row on this machine's USB SSD, queue depth 1). On a dedicated prefill the
+first chunks ramp up from `EXL3_NGRAM_RAMP_FIRST` tokens, multiplied by `EXL3_NGRAM_RAMP_GROW` each chunk
+until the normal `--chunk_size`; the later chunks' gathers then run on the row-table worker behind the GPU
+work of the earlier ones. Only chunk boundaries change (page aligned, same token order and forward
+semantics). Gated off for multimodal inputs, tensor parallel, and shared/cooldown chunking (when another job
+is generating). `EXL3_NGRAM_RAMP=0` restores the fixed chunking. See also the exact next-chunk lookahead
+(`ple_prefetch_next`), which now mirrors the prefill loop's bounds including the recurrent last-page split.
+
+### `EXL3_NGRAM_PREFETCH_MIN` (default: `64`)
+
+Position count below which a row-table prefetch declines to stage on the worker thread (decode-sized
+inputs gather inline, faster than the thread hop). The old default of 256 left the last chunk of a
+4096/8192-token prompt (255 positions) gathering inline at the PLE layer, exposed in the prefill.
 
 ### `EXL3_EMBED_STREAM` (default: `0`)
 

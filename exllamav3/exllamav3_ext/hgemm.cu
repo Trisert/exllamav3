@@ -6,6 +6,9 @@
 #include "util.cuh"
 #include "quant/exl3_devctx.cuh"
 #include "cublas_handle.cuh"
+#if !defined(USE_ROCM)
+    #include "hgemv_f16.cuh"
+#endif
 #include <limits>
 #if defined(USE_ROCM)
     #include "rocm/wmma_gemm.cuh"
@@ -83,6 +86,12 @@ static void hgemm_gemmex_impl
     }
 #endif
 
+#if !defined(USE_ROCM)
+    // Decode-class row counts: the fp16 GEMV (hgemv_f16.cu) where it is enabled and the shape is covered
+    if (size_m <= HGEMV_MAX_M && hgemv_f16_try(a, b, c, stream))
+        return;
+#endif
+
     // Set cuBLAS modes and workspace
     cublasHandle_t cublas_handle = exl3_cublas_handle(stream);
 
@@ -132,8 +141,9 @@ void hgemm
 
 #if defined(USE_ROCM)
 // Reconstruct-path GEMM. On CUDA this lives in hgemm_f16acc.cu, which ROCm builds leave out: always hipBLAS
-void hgemm_recon(at::Tensor a, at::Tensor b, at::Tensor c)
+void hgemm_recon(at::Tensor a, at::Tensor b, at::Tensor c, bool k64)
 {
+    (void) k64;
     hgemm(a, b, c);
 }
 #endif

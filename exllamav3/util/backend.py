@@ -59,6 +59,17 @@ MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
 # kernels (system-scope release / acquire), which are exact there and no slower
 MOE_MEMOPS = _env("EXL3_MOE_MEMOPS", 1, 0) != "0"
 
+# Fused MoE prefill kernel on Pascal sm_60 (emulated MMA, 16-row tiles): one launch per layer instead of the
+# per-expert graph loop (<= 32 rows per expert) and the batched reconstruct tier up to EXL3_MOE_FUSED_ROWS rows.
+# Other pre-Volta parts keep the reconstruct paths
+MOE_FUSED_SM60 = os.environ.get("EXL3_MOE_FUSED_SM60", "1") != "0"
+
+
+def moe_fused_cc_ok(cc: tuple[int, int]) -> bool:
+    """Compute capability check for the fused MoE prefill kernel: Volta and newer, plus sm_60 unless
+    EXL3_MOE_FUSED_SM60=0. The caller passes (0, 0) on ROCm, which this leaves as it was (not allowed)"""
+    return cc >= (7, 0) or (cc == (6, 0) and MOE_FUSED_SM60)
+
 # mHC launch-count folds at decode row counts (hc_mix_fused, hc_fuse.cuh): apply_ deferred into the next
 # site's mix, the following RMSNorm run inside its finalize. Bit-identical to the unfused launches; wins on
 # CUDA for R <= 8 (+6-11% at R = 1, neutral/slower past R = 8 due to 1-block/row norm) and up to R <= 32 on
@@ -81,10 +92,50 @@ ATTN_SPLIT_WARPS_STAGES = (8, 1) if ROCM else (4, 2)
 
 def attn_decode_config(device, hd_pad: int) -> tuple[int, int, int]:
     """(block_n, num_warps, num_stages) for the paged decode attention split kernel; block_n is the
-    kv tile, the top of the shared-memory ladder on devices that cannot hold it"""
+    kv tile, the top of the shared-memory ladder on devices that cannot hold it. EXL3_ATTN_DECODE_WS
+    ("warps,stages", A/B testing) pins the launch shape of this kernel only, not the QSA sparse one"""
+    block_n, warps, stages = _attn_decode_config(device, hd_pad)
+    ws = os.environ.get("EXL3_ATTN_DECODE_WS")
+    if ws:
+        warps, stages = (int(x) for x in ws.split(","))
+    return block_n, warps, stages
+
+
+def _attn_decode_config(device, hd_pad: int) -> tuple[int, int, int]:
+    env = os.environ.get("EXL3_ATTN_DECODE_BN")
     if hd_pad <= 128 and gfx_arch(device) == "gfx1100":
-        return 32, 2, 2
+        return (int(env) if env else 32), 2, 2
+    if env:
+        return int(env), *ATTN_SPLIT_WARPS_STAGES
+    if (attn_live_split(device) and not ROCM and hd_pad <= 128 and
+            torch.cuda.get_device_capability(device) == (7, 5)):
+        # sm_75, head_dim <= 128: 64-key tiles (LFM3-1.7B 8.0bpw, 4 kv heads, 8-bit cache, RTX 2060 decode:
+        # 131.8 -> 130.8 t/s at depth 512, 118.5 -> 122.5 at 8k, 90.4 -> 101.2 at 32k). On sm_60 the same change cost
+        # 7.5 % at depth 512 (gaining 3.8 % at 32k), and head_dim 256 was measured at 16 below, so both keep 16
+        return 64, *ATTN_SPLIT_WARPS_STAGES
+    if attn_live_split(device) and not ROCM and torch.cuda.get_device_capability(device) in ((6, 0), (7, 5)):
+        # With the live split, 16-key tiles: sm_60 / sm_75 run tl.dot on scalar FMAs, and the smaller tile halves
+        # the per-program latency at short contexts (microbenchmark, head_dim 256, q_len 2, 16 q / 2 kv heads,
+        # 4-bit cache: P100 63 -> 30 us, RTX 2060 90 -> 29 us at 500 keys; 98 -> 62 / 127 -> 83 us at 3500)
+        return 16, *ATTN_SPLIT_WARPS_STAGES
     return max(16, 8192 // hd_pad), *ATTN_SPLIT_WARPS_STAGES
+
+
+def attn_decode_native(device) -> bool:
+    """EXL3_ATTN_NATIVE: the CUDA-native decode split kernel (exllamav3_ext/attn_decode_native.cu) in place of the
+    Triton one in the graphed decode, where the shape allows it (q_len 1, 8-bit cache, head_dim 128, full attention).
+    0 = off, 1 / unset = sm_60 (Triton's scalar-FMA tl.dot there), 2 = any CUDA device (testing)"""
+    mode = os.environ.get("EXL3_ATTN_NATIVE", "1")
+    if mode == "0" or ROCM:
+        return False
+    return mode == "2" or compute_capability(device) == (6, 0)
+
+
+def attn_live_split(device) -> bool:
+    """EXL3_ATTN_LIVE_SPLIT (default on, 0 disables): the decode split kernel divides the live kv length (read from cache_seqlens on the
+    device) over its splits instead of the block-table bound the host derives split_len from. The generator pads
+    the table to 16 pages, so at short contexts most splits idled while a few walked several tiles each"""
+    return os.environ.get("EXL3_ATTN_LIVE_SPLIT", "1") == "1"
 
 
 # --- Turing (sm_75) prefill ---------------------------------------------------------------------------------
@@ -121,13 +172,25 @@ def _sm75_switch(name: str, device) -> bool:
 
 
 def sdpa_prefill(device) -> bool:
-    """Prefill chunks attend over a dense fp16 window with SDPA / fa75 (sm_75 default; EXL3_SDPA_PREFILL)"""
-    return _sm75_switch("EXL3_SDPA_PREFILL", device)
+    """Prefill chunks attend over a dense fp16 window with SDPA / fa75 (sm_75 and sm_60 default; EXL3_SDPA_PREFILL)"""
+    env = os.environ.get("EXL3_SDPA_PREFILL")
+    if env is not None:
+        return env.strip().lower() not in ("0", "", "false", "off", "no")
+    cc = compute_capability(device)
+    return cc == (7, 5) or cc == (6, 0)
 
 
 def fa75_prefill(device) -> bool:
     """The fa75 kernel for head_dim 256 on that path (sm_75 default; EXL3_FA75)"""
     return _sm75_switch("EXL3_FA75", device)
+
+
+def fa60_prefill(device) -> bool:
+    """The fa60 HFMA2 kernel for head_dim 256 on that path (sm_60 default; EXL3_FA60)"""
+    env = os.environ.get("EXL3_FA60")
+    if env is not None:
+        return env.strip().lower() not in ("0", "", "false", "off", "no")
+    return compute_capability(device) == (6, 0)
 
 
 def qc_prefill_two_pass_min_q(device) -> int:

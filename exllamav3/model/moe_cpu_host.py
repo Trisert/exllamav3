@@ -172,6 +172,13 @@ class MoeCpuTuning:
         # Fused-tier row tiles (32 / 64-row kernel instances per expert range), as EXL3_MOE_MTILE
         # on the GPU side
         self.mtile = os.environ.get("EXL3_MOE_MTILE", "1") != "0"
+        # Issue the streamed-expert DMA and the CPU-tail slot copies as raw cudaMemcpyAsync on
+        # the current stream instead of torch's copy_. The handoff segment and the pinned arena
+        # are cudaHostRegister'ed shared memory, which torch's copy_ does not reliably recognize
+        # as pinned: it then stages the transfer through a pageable buffer and blocks the host
+        # until the DMA finishes (1-8 ms per streamed batch here, and the prefill's main thread
+        # spends most of its time in those calls). EXL3_MOE_ASYNC_DMA=0 restores copy_ for A/B
+        self.async_dma = os.environ.get("EXL3_MOE_ASYNC_DMA", "1") != "0"
 
         # CPU kernel tier selection policy (EXL3_MOE_CPU_TIER):
         #   auto (default): sub-1s mini-benchmark of all hardware-supported SIMD tiers on worker
@@ -190,6 +197,9 @@ class MoeCpuTuning:
 
         # --- debug / kill switches ---
         self.stream_debug = bool(os.environ.get("EXL3_MOE_STREAM_DEBUG"))
+        # Debug: CUDA events around the stream-side flag wait of every collected CPU job, i.e. how long the compute
+        # stream sits blocked on the CPU worker (summed per device by wait_prof_report)
+        self.wait_prof = bool(os.environ.get("EXL3_MOE_WAIT_PROF"))
         self.cpu_prof = bool(os.environ.get("EXL3_MOE_CPU_PROF"))
         self.memops = MOE_MEMOPS
 
@@ -1724,6 +1734,21 @@ class MoeCpuHost:
             final_2d, slot["out_dev"], counts, slot_idx, ho,
             slot["done"], seq, slot["consumed"], self.gpu_base_ptr + 128)
 
+    def _copy(self, dst: torch.Tensor, src: torch.Tensor, kind: int):
+        """DMA between the handoff segment (or the pinned arena) and device memory. kind 1 is
+        host->device, 2 device->host; both directions here run on the current stream, so the
+        flag writes that follow stay ordered behind the transfer. With TUNING.async_dma the
+        transfer is a raw cudaMemcpyAsync (see cuda_host.h: torch's copy_ does not recognize
+        cudaHostRegister'ed memory as pinned and copies it synchronously through a staging
+        buffer). Contiguous views only; anything else keeps the torch path"""
+        if TUNING.async_dma and dst.is_contiguous() and src.is_contiguous():
+            nbytes = dst.numel() * dst.element_size()
+            if src.numel() * src.element_size() == nbytes:
+                if nbytes:
+                    ext.cuda_memcpy_async(dst.data_ptr(), src.data_ptr(), nbytes, kind)
+                return
+        dst.copy_(src, non_blocking = True)
+
     def _issue_compute(self, layer_idx, y, selected_experts, routing_weights, spec, out, h):
         """
         Stage inputs and publish one compute job per cap_rows chunk (descriptors, D2H copies
@@ -1783,9 +1808,9 @@ class MoeCpuHost:
             # may sit queued on a different stream than this issue
             if self.slot_last_seq[slot_idx]:
                 ext.exl3_moe_flag_wait(slot["consumed"], self.slot_last_seq[slot_idx], self.gpu_base_ptr + 128)
-            slot["x"][:n].copy_(y_pad[a:b], non_blocking = True)
-            slot["sel"][:n].copy_(sel32[a:b], non_blocking = True)
-            slot["w"][:n].copy_(routing_weights[a:b], non_blocking = True)
+            self._copy(slot["x"][:n], y_pad[a:b], 1)
+            self._copy(slot["sel"][:n], sel32[a:b], 1)
+            self._copy(slot["w"][:n], routing_weights[a:b], 1)
             ext.exl3_moe_flag_write(slot["data_ready"], seq)
             self.slot_last_seq[slot_idx] = seq
             jobs.append((seq, slot_idx, a, b, n))
@@ -1794,15 +1819,40 @@ class MoeCpuHost:
     def _collect_one(self, job, out, rtmp, h):
         seq, slot_idx, a, b, n = job
         slot = self.slots[slot_idx]
-        ext.exl3_moe_flag_wait(slot["done"], seq, self.gpu_base_ptr + 128)
-        if rtmp is None:
-            out[a:b].copy_(slot["out"][:n], non_blocking = True)
+        if TUNING.wait_prof:
+            ev0 = torch.cuda.Event(enable_timing = True)
+            ev1 = torch.cuda.Event(enable_timing = True)
+            ev0.record()
+            ext.exl3_moe_flag_wait(slot["done"], seq, self.gpu_base_ptr + 128)
+            ev1.record()
+            if not hasattr(self, "_wait_ev"):
+                self._wait_ev = []
+            self._wait_ev.append((torch.cuda.current_device(), ev0, ev1))
         else:
-            rtmp[:n].copy_(slot["out"][:n], non_blocking = True)
+            ext.exl3_moe_flag_wait(slot["done"], seq, self.gpu_base_ptr + 128)
+        if rtmp is None:
+            self._copy(out[a:b], slot["out"][:n], 1)
+        else:
+            self._copy(rtmp[:n], slot["out"][:n], 1)
             out[a:b] = rtmp[:n, :h]
         # Publish consumption AFTER the readback on this same stream: the slot's next tenant
         # (possibly issuing from another device) gates on this
         ext.exl3_moe_flag_write(slot["consumed"], seq)
+
+    def wait_prof_report(self):
+        """EXL3_MOE_WAIT_PROF: synchronize, return {device: (calls, total ms, max ms)} of the stream-side waits on the CPU
+        worker since the last call, and clear"""
+        evs = getattr(self, "_wait_ev", None)
+        if not evs:
+            return {}
+        res = {}
+        for dev, e0, e1 in evs:
+            e1.synchronize()
+            ms = e0.elapsed_time(e1)
+            n, tot, mx = res.get(dev, (0, 0.0, 0.0))
+            res[dev] = (n + 1, tot + ms, max(mx, ms))
+        self._wait_ev = []
+        return res
 
     def _collect_compute(self, jobs, out, rtmp, h):
         """Wait for each still-pending job and read its output back; the padded width is
@@ -1904,7 +1954,7 @@ class MoeCpuHost:
         ev0, ev1 = torch.cuda.Event(enable_timing = True), torch.cuda.Event(enable_timing = True)
         def timed_copy():
             ev0.record(st["copy_stream"])
-            st["vram_slots"][0][:probe // 2].copy_(self.wviews[0][:probe // 2], non_blocking = True)
+            self._copy(st["vram_slots"][0][:probe // 2], self.wviews[0][:probe // 2], 1)
             ev1.record(st["copy_stream"])
             ev1.synchronize()
             return probe / (ev0.elapsed_time(ev1) * 1e-3) / 1e9   # GB/s

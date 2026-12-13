@@ -2321,6 +2321,8 @@ void hc_apply
 
 #if defined(USE_ROCM)
     #include "rocm/gr_dots_rdna.cuh"
+#else
+    #include "hc_gr_decode3.cuh"
 #endif
 
 void gr_mix
@@ -2335,7 +2337,9 @@ void gr_mix
     c10::optional<at::Tensor> post,      // (R, H) float out, or none (final-mixer form)
     at::Tensor mixed,                    // (R, D) half or float out
     const c10::optional<at::Tensor>& y_prev,     // (R, D) float or half: deferred hc_apply y, or none
-    const c10::optional<at::Tensor>& post_prev   // (R, H) float: deferred hc_apply post, or none
+    const c10::optional<at::Tensor>& post_prev,  // (R, H) float: deferred hc_apply post, or none
+    int64_t variant                      // decode kernels: 0 = gr_*_kernel2 pair, 1 = gr_*_kernel3 pair
+                                         // (hc_gr_decode3.cuh, R <= 4, bit-identical), -1 = 1 on cc < 8
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(streams.device());
@@ -2392,6 +2396,36 @@ void gr_mix
     const size_t smem_dec = (size_t) (R * LR + R * 4) * sizeof(float);
     const bool fast = R <= GR_DECODE_MAX_R && LR > 0 && (LR % 2 == 0) && smem_dec <= 48 * 1024;
     const bool fold_fast = fast && yp_p != nullptr;
+#if !defined(USE_ROCM)
+    if (fast && variant != 0 && D % 256 == 0 && (D / 256) == 10 && ((LR + 63) / 64) == 5 &&
+        ((uintptr_t) dots.data_ptr()) % 16 == 0)
+    {
+        bool use3 = variant == 1;
+        if (variant < 0)
+        {
+            int dev; cudaGetDevice(&dev);
+            static int cc_major[64] = {};
+            if (dev < 64 && !cc_major[dev]) { cudaDeviceProp p; cudaGetDeviceProperties(&p, dev); cc_major[dev] = p.major; }
+            use3 = dev < 64 && cc_major[dev] < 8;
+        }
+        if (use3)
+        {
+            if (yp_p != nullptr)
+            {
+                hc_apply(streams, y_prev.value(), post_prev.value(), c10::nullopt, c10::nullopt, c10::nullopt);
+                yp_p = nullptr;
+                pp_p = nullptr;
+            }
+            if (gr_mix3_launch((const float*) streams.data_ptr(), ws_p, (const half*) fn.data_ptr(), w_p, (const half*) upt.data_ptr(),
+                               (float*) dots.data_ptr(), post ? (float*) post.value().data_ptr() : nullptr, mixed.data_ptr(),
+                               mixed.dtype() == at::kHalf, M, D, LR, R, (float) rms_eps, stream))
+            {
+                cuda_check(cudaPeekAtLastError());
+                return;
+            }
+        }
+    }
+#endif
     if (yp_p != nullptr && !fold_fast)
     {
         // Flush deferred apply on paths that don't fuse it (ROCm, R > GR_DECODE_MAX_R, LR == 0, odd LR, >48 KB smem)
@@ -2399,7 +2433,6 @@ void gr_mix
         yp_p = nullptr;
         pp_p = nullptr;
     }
-
     if (fast)
     {
         float* s_p = (float*) streams.data_ptr();

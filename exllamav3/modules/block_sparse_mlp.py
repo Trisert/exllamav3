@@ -9,7 +9,7 @@ from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
 from ..ext import exllamav3_ext as ext
-from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ
+from ..util.backend import MOE_FUSED_ROWS, MOE_BATCH_RECON, MOE_MTILE, DECODE_MAX_BSZ, moe_fused_cc_ok
 from dataclasses import dataclass
 from .mlp import MLP, GatedMLP, capture_out_sensitivity, MAX_BSZN
 from .rmsnorm import RMSNorm
@@ -39,6 +39,7 @@ BATCH_RECON = MOE_BATCH_RECON
 # launch
 MTILE = MOE_MTILE
 MTILE_T1, MTILE_T2 = 16, 32
+MTILE_SM60 = os.environ.get("EXL3_MOE_MTILE_SM60", "0") != "0"
 # Fused-kernel row capacity per expert when the wide tiles apply: with them the fused kernel
 # beats the batched reconstruct tier up to 256 rows (Qwen3.8 4k chunk: 128 -> 256 rows +3%)
 FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
@@ -582,9 +583,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 self.multi_up.q_cb(),
                 self.multi_down.q_cb(),
             )
+            dev_idx = torch.device(self.device).index or 0
+            cc = torch.cuda.get_device_capability(dev_idx) if not torch.version.hip else (0, 0)
             self.support_fused = (
                 cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
-                self.support_quant_paths
+                self.support_quant_paths and moe_fused_cc_ok(cc)
             )
 
         # Temp buffers for graph, dq and fused-bsz1 paths
@@ -621,8 +624,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Completion counters + expert-run table of the fused decode kernels
         # (BC_BlockSparseMLP.run_bszN): the kernels reset each other's counters for the next
-        # call, so they only need zeroing once
-        coop_ctr = g_tensor_cache.get(device, (bszn_rows * (I // 128) + MAX_BSZN * (Ho // 128) + 2 * bszn_rows + 3,), torch.int, "moe1_coop_ctr")
+        # call, so they only need zeroing once. The tail (queue + per-slot ready counters,
+        # bszn_rows + 2) enables the persistent single-launch kernel (exl3_moe_coop_ctr_len_fused)
+        coop_ctr = g_tensor_cache.get(device, (bszn_rows * (I // 128) + MAX_BSZN * (Ho // 128) + 3 * bszn_rows + 5,), torch.int, "moe1_coop_ctr")
         coop_ctr.zero_()
         # Rotated up-projection input per slot for the fused kernels at bsz > 1 (yh holds the gate's)
         had_u = g_tensor_cache.get(device, (bszn_rows, Hi), torch.half, "moe1_temp_hidden_u")
@@ -765,8 +769,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             # row capacity rises to FUSED_ROWS_WIDE. Dims that are multiples of 256 keep the
             # N = 256 instance for the <= 16-row launch only (it is the faster 16-row tiling)
             if self.support_fused:
-                self.mtile_ok = MTILE and bool(self.multi_up.mul1)
-                self.fused_rows = FUSED_ROWS_WIDE if self.mtile_ok else TEMP_ROWS_FUSED
+                dev_idx = torch.device(device).index or 0
+                cc = torch.cuda.get_device_capability(dev_idx) if not torch.version.hip else (0, 0)
+                # sm_60 (EXL3_MOE_MTILE_SM60=1, default off until measured): the 32-row instance runs on Pascal
+                # (exl3_moe clamps the 64-row request to 32); the fused row capacity stays at the plain
+                # value there, so heavier experts keep the reconstruct tier
+                mtile_sm60 = cc == (6, 0) and MTILE_SM60
+                self.mtile_ok = MTILE and bool(self.multi_up.mul1) and (cc >= (7, 0) or mtile_sm60)
+                self.fused_rows = FUSED_ROWS_WIDE if (self.mtile_ok and cc >= (7, 0)) else TEMP_ROWS_FUSED
                 R = self.fused_rows
                 C = ext.exl3_moe_max_concurrency(torch.device(device).index)
                 self.fused_mode_buffers = FusedBuffers(
@@ -1184,7 +1194,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
         bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
-
         # Routing
         if self.router_pre_norm:
             z = self.router_pre_norm.forward(y, params, out_dtype = torch.half)
@@ -1459,7 +1468,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             if fused_total:
                                 fused_tbl = all_tbls[1:3]
                             wave_tbls = all_tbls[wave_row0:]
-                            scratch = torch.empty((max(max_wave_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                            scratch = torch.zeros((max(max_wave_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
                         else:
                             base = np.zeros(E1, dtype = np.int64)
                             kind = np.zeros(E1, dtype = np.int64)
@@ -1475,7 +1484,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                     base[e] = n_slots + offs[b]; kind[e] = 2
                                 n_slots += rows_g
                             tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
-                            scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                            scratch = torch.zeros((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
 
                 fused_scratch = (scratch[:fused_total] if wave_mode else scratch) if scratch is not None else None
                 fused_base = fused_tbl[0] if wave_mode and fused_tbl is not None else (tables[0] if tables is not None else None)

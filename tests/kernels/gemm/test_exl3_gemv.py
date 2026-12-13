@@ -5,7 +5,7 @@ that Config.use_mgemm keys its fuse/unfuse decision on.
 
 exl3_gemv contract: C (..., n) = A (..., k) @ W for W = diag(suh) H W_hat H diag(svh) (the EXL3 linear), every
 leading dim of A flattened into m <= 8 rows, C fp16 or fp32; A is not modified, nothing outside C is written, and
-repeat launches are bit-identical. Eligible: k, n multiples of 128; K = 2..4 with mcg / mul1, K = 4 with 3INST,
+repeat launches are bit-identical. Eligible: k, n multiples of 128; K = 2..6 with mcg / mul1 and K = 7, 8 with mul1 (5..8 bpw run through staged tile words), K = 4 with 3INST,
 K = 1.5 / 2.5 / 3.5 with mul1; suh, A_had (scratch) and svh all given. Everything else is rejected with an error.
 Both kernel configurations are exercised (n <= 8192 narrow, n > 8192 wide; narrow at n = 8192 runs past one wave of
 the unbounded integer instance, so it takes the two-blocks-per-SM one), and m = 1 (MMODE 0) and 2..8.
@@ -44,9 +44,21 @@ CASES = [
     (2, "mcg", 1, 512, 8320, False),        # wide config
     (2, "mul1", 3, 1024, 640, True),
     (3, "mcg", 5, 384, 512, False),
+    (5, "mcg", 1, 512, 1024, False),
+    (5, "mul1", 3, 384, 640, True),
+    (5, "mcg", 8, 256, 8320, False),        # wide config
     (3, "mul1", 7, 512, 8448, True),        # wide config
     (4, "mul1", 4, 256, 8192, False),       # narrow, past one wave: two-blocks-per-SM instance
     (3, "mcg", 2, 256, 8192, True),         # narrow, past one wave: two-blocks-per-SM instance
+    (6, "mul1", 1, 512, 1024, False),
+    (6, "mul1", 2, 384, 640, True),
+    (6, "mcg", 1, 256, 8320, True),         # wide config
+    (6, "mul1", 2, 512, 8448, False),       # wide config (MTP verify shape class of a 6 bpw lm_head)
+    (6, "mul1", 5, 256, 768, False),
+    (7, "mul1", 1, 512, 1024, False),
+    (8, "mul1", 1, 512, 1024, False),
+    (8, "mul1", 3, 384, 640, True),
+    (8, "mul1", 2, 512, 8448, False),       # wide config
     (1.5, "mul1", 1, 1024, 1024, False),
     (2.5, "mul1", 4, 512, 768, True),
     (3.5, "mul1", 8, 256, 8320, False),     # wide config
@@ -137,7 +149,7 @@ def test_gemv_rejects_ineligible(device):
     else:
         cases = [
             ((9, 256, 256, 3, False, True), "not eligible"),        # m > 8
-            ((1, 256, 256, 5, False, True), "not eligible"),        # K = 5
+            ((1, 256, 256, 9, False, True), "not eligible"),        # K = 9
             ((1, 256, 256, 1, False, True), "not eligible"),        # K = 1
             ((1, 256, 256, 3, False, False), "not eligible"),       # 3INST below K = 4
             ((1, 272, 256, 3, False, True), "not eligible"),        # k % 128
@@ -183,6 +195,12 @@ def test_int8_max_k_gates_int8_path(device):
     against the exact product, while every fp16 path stays at a few fp16 roundoffs (< 2.5e-3, see above)"""
     if is_rocm():
         pytest.skip("exl3_gemm takes the RDNA GEMVs for m <= 8, so the int8 GEMV is never reached on ROCm")
+    props = torch.cuda.get_device_properties(torch.device(device))
+    smem_optin = getattr(props, "shared_memory_per_block_optin", None)
+    if smem_optin is None:
+        smem_optin = ext.g_get_smem_max(torch.device(device).index)
+    if smem_optin < 80 * 1024:
+        pytest.skip("the int8 GEMV needs 80 KB of shared memory per block and declines on smaller devices")
     max_k = ext.exl3_gemv_int8_max_k(torch.device(device).index)
     k, n = 1024, 1024
     for K, expect_int8 in ((max_k, True), (max_k + 1, False)):
@@ -239,3 +257,59 @@ def test_empty_gemv(device, fp32, m, k, n):
     with pytest.raises(RuntimeError, match = "incorrect datatype"):
         ext.exl3_gemv(A, tr, C.bfloat16(), suh, torch.empty_like(A), svh, False, True)
     _device_still_works(device)
+
+
+# Balanced split of the m = 1 GEMV (EXL3_GEMV_BALANCE): cells spread evenly over all warps of the co-resident wave, fp32
+# partial rows reduced in a fixed order. Shapes with column-group counts that do not divide the block count (any device),
+# K = 2..8 mul1, fp16 and fp32 C. The balanced kernel must match the float64 reference to the same tolerance as the
+# regular path, agree with the regular path to fp16-roundoff level, and repeat launches must be bit-identical.
+BAL_CASES = [
+    # K, k, n, fp32
+    (4, 2048, 1920, False),
+    (4, 7680, 2176, False),
+    (4, 1920, 7808, True),
+    (4, 640, 4224, False),
+    (2, 2560, 2432, False),
+    (3, 1280, 3200, True),
+    (5, 2048, 2304, False),
+    (6, 1024, 8576, False),     # wide / many groups
+    (7, 1536, 2688, True),
+    (8, 2048, 1792, False),
+]
+
+
+def _bal_worker(A, tr, suh, svh, n, K, fp32):
+    import torch
+    from exllamav3.ext import exllamav3_ext as ext
+    from testlib.env import get_test_device
+    device = get_test_device()
+    torch.cuda.set_device(device)
+    A = A.to(device); tr = tr.to(device); suh = suh.to(device); svh = svh.to(device)
+    out = []
+    for _ in range(2):
+        C = torch.empty((A.shape[0], n), dtype = torch.float if fp32 else torch.half, device = device)
+        ext.exl3_gemv(A, tr, C, suh, torch.empty_like(A), svh, False, True)
+        out.append(C.cpu())
+    torch.cuda.synchronize(device)
+    return out
+
+
+def _bal_run(A, tr, suh, svh, n, K, fp32, balance):
+    return run_isolated(_bal_worker, A, tr, suh, svh, n, K, fp32, env = {"EXL3_GEMV_BALANCE": balance})
+
+
+@pytest.mark.parametrize("K, k, n, fp32", BAL_CASES)
+def test_gemv_balanced_matches_reference(device, K, k, n, fp32):
+    if is_rocm():
+        pytest.skip("RDNA GEMV has no balanced split")
+    p, suh, svh, g = _weights(k, n, K, 17 * k + n)
+    A = (torch.randn(1, k, generator = g) * 0.5).half()
+    ref = tref.linear(A, p, suh, svh, K, "mul1")
+    tr = torch.from_numpy(p.copy())
+    reg = _bal_run(A, tr, suh, svh, n, K, fp32, "0")
+    bal = _bal_run(A, tr, suh, svh, n, K, fp32, "2")
+    _assert_close(bal[0], ref)
+    assert torch.equal(bal[0], bal[1]), "repeat launch differs"
+    e = bal[0].double() - reg[0].double()
+    assert (e.pow(2).mean().sqrt() / reg[0].double().pow(2).mean().sqrt()).item() < 2e-3
+    assert torch.equal(reg[0], reg[1])

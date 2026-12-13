@@ -9,6 +9,10 @@ import os
 from ...util import profile_opt
 
 AUTO_RECONSTRUCT_THRESHOLD = 144
+# Pascal sm_60: the reconstruct path's GEMM runs on HFMA2 there (hgemm_f16acc.cu, hfma2) and the tile GEMM on
+# emulated MMA, so reconstruct + GEMM wins from far fewer rows (e.g. the 132-row tail chunk of a 645-token
+# prompt: +5% prompt t/s with 64). EXL3_RECON_THRESHOLD_SM60 overrides
+AUTO_RECONSTRUCT_THRESHOLD_SM60 = int(os.environ.get("EXL3_RECON_THRESHOLD_SM60", 64))
 MAX_RECONSTRUCT_SLICE_N = 32768
 INT8_RECONSTRUCT_SLICE_N = int(os.environ.get("EXL3_INT8_SLICE_N", "32768"))
 RECONSTRUCT_SLICE_GRANULARITY_N = 128
@@ -62,6 +66,8 @@ class LinearEXL3:
             from ...model.config import NullConfig
             config = NullConfig()
         self.config = config
+        # 64-element fp16 partials in the sm_60 prefill GEMM, where the model asks for it (Lfm3Config)
+        self.gemm_k64 = bool(getattr(config, "prefill_gemm_k64", False))
         self.transformers_fix = transformers_fix
         self.key = key
 
@@ -90,6 +96,7 @@ class LinearEXL3:
 
         self._fused_reconstruct = None
         self._fused_reconstruct_min_rows = 1024
+        self._recon_threshold = None
         self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), self.out_dtype)
         # K is the bitrate (int, or float for the half-integer rates); the C++ side decomposes it
         self.bc = ext.BC_LinearEXL3(
@@ -146,7 +153,11 @@ class LinearEXL3:
         reconstruct = params.get("reconstruct")
         if not reconstruct:
             rows = x.numel() // x.shape[-1]
-            if rows <= AUTO_RECONSTRUCT_THRESHOLD or self.config.infer_params.no_reconstruct:
+            if self._recon_threshold is None:
+                cc = torch.cuda.get_device_capability(self.trellis.device) \
+                    if self.trellis.is_cuda and not torch.version.hip else (0, 0)
+                self._recon_threshold = AUTO_RECONSTRUCT_THRESHOLD_SM60 if cc == (6, 0) else AUTO_RECONSTRUCT_THRESHOLD
+            if rows <= self._recon_threshold or self.config.infer_params.no_reconstruct:
                 dtype = out_dtype or self.default_out_dtype
                 return self.bc.run_alloc(x, self.out_features, dtype == torch.float)
 
@@ -291,7 +302,7 @@ class LinearEXL3:
                 ext.reconstruct_had_slice(w, self.trellis, self.suh, self.svh, self.K, self.mcg, self.mul1, 0)
             else:
                 self._reconstruct_inner(w, 0)
-            ext.hgemm_recon(xh, w, y_)
+            ext.hgemm_recon(xh, w, y_, self.gemm_k64)
         else:
             numel_ = self.in_features * MAX_RECONSTRUCT_SLICE_N
             w_ = torch.empty((numel_,), dtype = torch.half, device = self.trellis.device)
@@ -304,7 +315,7 @@ class LinearEXL3:
                         w, self.trellis, self.suh, self.svh[n_start:], self.K, self.mcg, self.mul1, n_start)
                 else:
                     self._reconstruct_inner(w, n_start)
-                ext.hgemm_recon(xh, w, y_[:, n_start:n_end])
+                ext.hgemm_recon(xh, w, y_[:, n_start:n_end], self.gemm_k64)
 
         if not use_fused:
             ext.had_r_128(y_, y_, None, self.svh, 1.0)

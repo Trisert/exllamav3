@@ -28,10 +28,18 @@
 #define EXL3_SLOT_OFFSET (MOE_SCHED_OFFSET + MOE_SCHED_INTS + 2)
 #define EXL3_SLOT_FLOATS (1024 * 1024)
 
+// Balanced GEMV partial-sum workspace (fp32), after EXL3_SLOT_FLOATS at the end of the lock buffer.
+// Overwritten before every read, no initialization needed. Offset rounded up to 16 bytes
+#ifndef EXL3_GEMV_WS_FLOATS
+#define EXL3_GEMV_WS_FLOATS (4 * 1024 * 1024)
+#endif
+#define EXL3_GEMV_WS_OFFSET (((EXL3_SLOT_OFFSET + EXL3_SLOT_FLOATS) + 3) / 4 * 4)
+
 // Workspace size
 #define WORKSPACE_SIZE (16*1024*1024)
 
 #define MAX_DEVICES 16
+#define CC_PASCAL     0
 #define CC_OLD        1
 #define CC_AMPERE     2
 #define CC_ADA        3

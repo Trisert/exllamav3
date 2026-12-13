@@ -13,12 +13,34 @@
 // Max observed error vs fp32 accumulation is ~1% of output RMS at k=4096, well below quantization noise.
 // Only enabled for sm_86 for now; unvalidated on other archs where fp32-acc HMMA is also half rate.
 #ifndef EXL3_GEMM_H_ACC
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 600 || __CUDA_ARCH__ == 750)
     #define EXL3_GEMM_H_ACC 1
 #else
     #define EXL3_GEMM_H_ACC 0
 #endif
 #endif
+
+__device__ __forceinline__ float load_float_cg(const float* ptr)
+{
+#if EXL3_SM60 || EXL3_SM75
+    float val;
+    asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(val) : "l"(ptr));
+    return val;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ half2 load_half2_cg(const half2* ptr)
+{
+#if EXL3_SM60 || EXL3_SM75
+    uint32_t val;
+    asm volatile("ld.global.cg.b32 %0, [%1];\n" : "=r"(val) : "l"(ptr));
+    return *reinterpret_cast<const half2*>(&val);
+#else
+    return *ptr;
+#endif
+}
 
 // TILESIZE_M == 16 is the dense / decode shape: one m16 row fragment, A fragments double-buffered
 // across the fragment stages (codegen unchanged by the multi-row support below). TILESIZE_M > 16
@@ -687,13 +709,13 @@ void exl3_gemm_kernel_inner
                     if constexpr (c_fp32)
                     {
                         float* c_ptr = gl_c_ptr_32 + r0 * size_n_stride + (n0 + n) * 8 + c;
-                        frag_c[0][n][0] += *c_ptr++;
-                        frag_c[0][n][1] += *c_ptr++;
+                        frag_c[0][n][0] += load_float_cg(c_ptr);
+                        frag_c[0][n][1] += load_float_cg(c_ptr + 1);
                     }
                     else
                     {
                         half2* c_ptr = (half2*) (gl_c_ptr_16 + r0 * size_n_stride + (n0 + n) * 8 + c);
-                        float2 interm = __half22float2(*c_ptr);
+                        float2 interm = __half22float2(load_half2_cg(c_ptr));
                         frag_c[0][n][0] += interm.x;
                         frag_c[0][n][1] += interm.y;
                     }
@@ -703,13 +725,13 @@ void exl3_gemm_kernel_inner
                     if constexpr (c_fp32)
                     {
                         float* c_ptr = gl_c_ptr_32 + r1 * size_n_stride + (n0 + n) * 8 + c;
-                        frag_c[0][n][2] += *c_ptr++;
-                        frag_c[0][n][3] += *c_ptr++;
+                        frag_c[0][n][2] += load_float_cg(c_ptr);
+                        frag_c[0][n][3] += load_float_cg(c_ptr + 1);
                     }
                     else
                     {
                         half2* c_ptr = (half2*) (gl_c_ptr_16 + r1 * size_n_stride + (n0 + n) * 8 + c);
-                        float2 interm = __half22float2(*c_ptr);
+                        float2 interm = __half22float2(load_half2_cg(c_ptr));
                         frag_c[0][n][2] += interm.x;
                         frag_c[0][n][3] += interm.y;
                     }
@@ -731,13 +753,13 @@ void exl3_gemm_kernel_inner
                         if constexpr (c_fp32)
                         {
                             float* c_ptr = gl_c_ptr_32 + r0 * size_n_stride + (n0 + n) * 8 + c;
-                            frag_c[m][n][0] += *c_ptr++;
-                            frag_c[m][n][1] += *c_ptr++;
+                            frag_c[m][n][0] += load_float_cg(c_ptr);
+                            frag_c[m][n][1] += load_float_cg(c_ptr + 1);
                         }
                         else
                         {
                             half2* c_ptr = (half2*) (gl_c_ptr_16 + r0 * size_n_stride + (n0 + n) * 8 + c);
-                            float2 interm = __half22float2(*c_ptr);
+                            float2 interm = __half22float2(load_half2_cg(c_ptr));
                             frag_c[m][n][0] += interm.x;
                             frag_c[m][n][1] += interm.y;
                         }
@@ -747,13 +769,13 @@ void exl3_gemm_kernel_inner
                         if constexpr (c_fp32)
                         {
                             float* c_ptr = gl_c_ptr_32 + r1 * size_n_stride + (n0 + n) * 8 + c;
-                            frag_c[m][n][2] += *c_ptr++;
-                            frag_c[m][n][3] += *c_ptr++;
+                            frag_c[m][n][2] += load_float_cg(c_ptr);
+                            frag_c[m][n][3] += load_float_cg(c_ptr + 1);
                         }
                         else
                         {
                             half2* c_ptr = (half2*) (gl_c_ptr_16 + r1 * size_n_stride + (n0 + n) * 8 + c);
-                            float2 interm = __half22float2(*c_ptr);
+                            float2 interm = __half22float2(load_half2_cg(c_ptr));
                             frag_c[m][n][2] += interm.x;
                             frag_c[m][n][3] += interm.y;
                         }
@@ -967,6 +989,45 @@ void exl3_gemm_kernel_inner
     // Perform tensor core matmul on current tile
     auto matmul = [&] (int buf)
     {
+#if EXL3_SM60
+        if constexpr (TILEBLOCKS_M == 1)
+        {
+            half2 a_rows[2][8];
+            exl3_gather_a_rows(frag_a[buf], a_rows);
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                #if EXL3_GEMM_H_ACC
+                    exl3_mma_m16n8k16_f16_with_a(a_rows, frag_b[buf][n], frag_c_h[0][n]);
+                #else
+                    exl3_mma_m16n8k16_f32_with_a(a_rows, frag_b[buf][n], frag_c[0][n]);
+                #endif
+            }
+        }
+        else
+        {
+            half2 a_rows[TILEBLOCKS_M][2][8];
+            #pragma unroll
+            for (int m = 0; m < TILEBLOCKS_M; ++m)
+                exl3_gather_a_rows(frag_a[m], a_rows[m]);
+
+            #pragma unroll
+            for (int n = 0; n < FRAGS_N_PER_WARP; ++n)
+            {
+                half2 b_cols[2][8];
+                exl3_gather_b_cols(frag_b[buf][n], b_cols);
+                #pragma unroll
+                for (int m = 0; m < TILEBLOCKS_M; ++m)
+                {
+                    #if EXL3_GEMM_H_ACC
+                        exl3_mma_m16n8k16_f16_pregathered(a_rows[m], b_cols, frag_c_h[m][n]);
+                    #else
+                        exl3_mma_m16n8k16_f32_pregathered(a_rows[m], b_cols, frag_c[m][n]);
+                    #endif
+                }
+            }
+        }
+#else
         if constexpr (TILEBLOCKS_M == 1)
         {
             #pragma unroll
@@ -993,6 +1054,7 @@ void exl3_gemm_kernel_inner
                     #endif
                 }
         }
+#endif
     };
 
     // Start global to shared pipeline

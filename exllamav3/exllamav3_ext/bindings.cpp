@@ -1,6 +1,7 @@
 #include <cuda_fp16.h>
 
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -10,7 +11,11 @@
 
 #include "norm.cuh"
 #include "hgemm.cuh"
+#if !defined(USE_ROCM)
+#include "hgemv_f16.cuh"
+#endif
 #include "turing/fa75.cuh"
+#include "pascal/fa60.cuh"
 #include "rope.cuh"
 #include "activation.cuh"
 #include "softcap.cuh"
@@ -18,6 +23,7 @@
 #include "routing.cuh"
 #include "gdn.cuh"
 #include "add.cuh"
+#include "short_conv.cuh"
 #include "dflash2.cuh"
 #include "attn_res.cuh"
 #include "markov_head.cuh"
@@ -61,6 +67,7 @@
 
 #include "libtorch/gated_delta_net.h"
 #include "libtorch/attention.h"
+#include "attn_decode_native.h"
 #include "libtorch/shared_kv_attention.h"
 #include "libtorch/mla_attention.h"
 #include "libtorch/linear.h"
@@ -96,6 +103,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("HAS_DET_GEMM") = true;              // routing_gemm_det, det_quant_weight, det_math_test
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
+    m.attr("HAS_HGEMV_F16") = cuda_only;        // hgemv_f16
     m.attr("HAS_DFLASH2") = true;               // dflash2_dynconv, dflash2_selector_walk, dflash2_topk
 
     m.def("stloader_read", &stloader_read, "stloader_read");
@@ -119,6 +127,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("constant_bias"), py::arg("constant_scale"), py::arg("span_heads"),
         py::arg("add_residual"), py::arg("w_groups") = 1);
     m.def("rms_norm_res_in", &rms_norm_res_in, "rms_norm_res_in");
+    m.def("rms_norm_post_pre", &rms_norm_post_pre, "rms_norm_post_pre");
     m.def("gated_rms_norm", &gated_rms_norm, "gated_rms_norm");
     m.def("softcap", &softcap, "softcap");
     m.def("sparse_head_argmax", &sparse_head_argmax, "sparse_head_argmax",
@@ -182,7 +191,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gr_mix", &gr_mix, "gr_mix",
           py::arg("streams"), py::arg("wstreams"), py::arg("fn"), py::arg("upt"), py::arg("w"),
           py::arg("rms_eps"), py::arg("dots"), py::arg("post"), py::arg("mixed"),
-          py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none());
+          py::arg("y_prev") = py::none(), py::arg("post_prev") = py::none(),
+          py::arg("variant") = -1);
     m.def("gr_mix_tiled", &gr_mix_tiled, "gr_mix_tiled",
           py::arg("streams"), py::arg("w"), py::arg("proj_i8"), py::arg("proj_sb"),
           py::arg("up_i8"), py::arg("up_sb"), py::arg("rms_eps"), py::arg("M"),
@@ -248,6 +258,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("exl3_moe_cpu_has_avx2", &exl3_moe_cpu_has_avx2, "exl3_moe_cpu_has_avx2");
     m.def("exl3_moe_flag_write", &exl3_moe_flag_write, "exl3_moe_flag_write");
     m.def("exl3_moe_flag_wait", &exl3_moe_flag_wait, "exl3_moe_flag_wait");
+    m.def("exl3_moe_wait_ts_report", &exl3_moe_wait_ts_report, "exl3_moe_wait_ts_report");
     m.def("exl3_moe_split_issue_fused", &exl3_moe_split_issue_fused, "exl3_moe_split_issue_fused");
     m.def("exl3_moe_split_collect_fused", &exl3_moe_split_collect_fused, "exl3_moe_split_collect_fused");
     m.def("moe_unswizzle_trellis", &moe_unswizzle_trellis, "moe_unswizzle_trellis",
@@ -282,7 +293,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("n_div") = 0);
     m.def("hgemm", &hgemm, "hgemm");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
-    m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
+    m.def("hgemm_recon", &hgemm_recon, "hgemm_recon", py::arg("a"), py::arg("b"), py::arg("c"), py::arg("k64") = false);
     m.def("igemm_recon", &igemm_recon, "igemm_recon");
     m.def("igemm_had_dequant", &igemm_had_dequant, "igemm_had_dequant");
     m.def("reconstruct_int8_slice", &reconstruct_int8_slice, "reconstruct_int8_slice");
@@ -293,8 +304,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hgemm_ragged", &hgemm_ragged, "hgemm_ragged");
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
     m.def("hgemm_f16acc_status", &hgemm_f16acc_status, "hgemm_f16acc_status");
+    m.def("hgemm_hfma2", &hgemm_hfma2, "hgemm_hfma2", py::arg("a"), py::arg("b"), py::arg("c"), py::arg("bm") = 128);
+    m.def("hgemv_f16", &hgemv_f16, "hgemv_f16", py::arg("a"), py::arg("b"), py::arg("c"), py::arg("ksplit") = 0);
     m.def("fa75_fwd", &fa75_fwd, "fa75_fwd");
     m.def("fa75_fwd_slice", &fa75_fwd_slice, "fa75_fwd_slice");
+    m.def("fa60_fwd", &fa60_fwd, "fa60_fwd");
+    m.def("fa60_fwd_window", &fa60_fwd_window, "fa60_fwd_window");
 #endif
     m.def("rope", &rope, "rope");
     m.def("gen_mrope_pos_ids", &gen_mrope_pos_ids, "gen_mrope_pos_ids");
@@ -330,6 +345,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("mul_softplus_broadcast_", &mul_softplus_broadcast_, "mul_softplus_broadcast_");
     m.def("add_sigmoid_gate_proj", &add_sigmoid_gate_proj, "add_sigmoid_gate_proj");
     m.def("add", &add, "add");
+    m.def("short_conv_decode", &short_conv_decode, "short_conv_decode");
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");
@@ -419,6 +435,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("x"), py::arg("token_sorted"), py::arg("seg_start"), py::arg("seg_count"),
           py::arg("out"), py::arg("cmax") = 0);
     m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
+    m.def("exl3_moe_coop_pair", &exl3_moe_coop_pair, "exl3_moe_coop_pair");
 
     m.def("bighead_attn", &bighead_attn, "bighead_attn");
     m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");
@@ -427,6 +444,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     #include "libtorch/linear_bc.h"
     #include "libtorch/gated_delta_net_bc.h"
     #include "libtorch/attention_bc.h"
+    m.def("make_decode_split_native", &make_decode_split_native,
+          py::arg("group"), py::arg("head_dim"), py::arg("bits"), py::arg("scale"), py::arg("n_kv_heads"),
+          py::arg("page_size"), py::arg("live_split"), py::arg("block_rows"));
     #include "libtorch/shared_kv_attention_bc.h"
     #include "libtorch/mla_attention_bc.h"
     #include "libtorch/gated_rmsnorm_bc.h"

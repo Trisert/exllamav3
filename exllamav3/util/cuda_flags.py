@@ -47,6 +47,7 @@ HIP_EXCLUDED_SOURCES = {
     "igemm_had.cu",         # CUDA INT8 tensor-core GEMM with fused Hadamard epilogue + cublasLt INT8 path
     "exl3_gemv_fp32.cu",    # CUDA cp.async / dp4a fp32-exact K=7/8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
     "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
+    "hgemv_f16.cu",         # decode fp16 GEMV (sm_60 / sm_75); RDNA has rocm/hgemm_narrow_rdna.cuh
     # Replaced on ROCm by an implementation of the same interface under rocm/
     "exl3_gemv.cu",         # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)
     # The GEMM kernel map, MoE host, comp units and MoE instance units are shared: the kernel headers select
@@ -304,6 +305,8 @@ def cuda_cflags(cuda_home: str | None = None, debug: bool = False, hip: bool = F
         flags += ["-lineinfo"]
     flags += [
         "-O3", "--use_fast_math",
+        "-Wno-deprecated-gpu-targets",
+        "-Xptxas", "-dlcm=cg",
         "-Xcudafe", "--diag_suppress=177",
         "-Xcudafe", "--diag_suppress=20012",
     ]

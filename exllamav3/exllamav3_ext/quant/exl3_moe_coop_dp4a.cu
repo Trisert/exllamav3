@@ -81,7 +81,11 @@ constexpr int dp4a_smem_b_bytes(int I)
 __device__ __forceinline__ uint32_t dp4a_uu(uint32_t a, uint32_t b, uint32_t c)
 {
     uint32_t d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && !defined(USE_ROCM)
     asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+#else
+    d = __dp4a(a, b, c);
+#endif
     return d;
 }
 
@@ -995,6 +999,8 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_a(float K_gu, int cb, int Hi, int I,
 {
     using namespace exl3_moe_coop_dp4a_ns;
     if (!exl3_moe_coop_dp4a_enabled() || cb != 2) return { nullptr, 0, 0, 0 };
+    if (DevCtx::instance().get_cc(device) == CC_PASCAL) return { nullptr, 0, 0, 0 };
+    const int smem_max = DevCtx::instance().get_smem_request(device);
     const BitsK bk = bits_from_K(K_gu);
     if (bk.half) { if (bk.bits < 1 || bk.bits > 3) return { nullptr, 0, 0, 0 }; }
     else         { if (bk.bits < 1 || bk.bits > 4) return { nullptr, 0, 0, 0 }; }
@@ -1006,13 +1012,13 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_a(float K_gu, int cb, int Hi, int I,
         do { \
             if (bsz1) { \
                 int smem = dp4a_smem_a_bytes<K_, H_, true>(Hi); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, true, true> \
                                 : (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, false, true>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \
             } else { \
                 int smem = dp4a_smem_a_bytes<K_, H_, false>(Hi); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, true, false> \
                                 : (void*) exl3_moe_coop_dp4a_a_kernel<K_, H_, false, false>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \
@@ -1046,6 +1052,8 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_b(float K_d, int cb, int I, int Ho, 
 {
     using namespace exl3_moe_coop_dp4a_ns;
     if (!exl3_moe_coop_dp4a_enabled() || cb != 2) return { nullptr, 0, 0, 0 };
+    if (DevCtx::instance().get_cc(device) == CC_PASCAL) return { nullptr, 0, 0, 0 };
+    const int smem_max = DevCtx::instance().get_smem_request(device);
     const BitsK bk = bits_from_K(K_d);
     if (bk.half) { if (bk.bits < 1 || bk.bits > 3) return { nullptr, 0, 0, 0 }; }
     else         { if (bk.bits < 1 || bk.bits > 4) return { nullptr, 0, 0, 0 }; }
@@ -1057,13 +1065,13 @@ MoeCoopDp4aKernel exl3_moe_coop_dp4a_select_b(float K_d, int cb, int I, int Ho, 
         do { \
             if (bsz1) { \
                 int smem = dp4a_smem_b_bytes<K_, H_, true>(I); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, true, true> \
                                 : (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, false, true>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \
             } else { \
                 int smem = dp4a_smem_b_bytes<K_, H_, false>(I); \
-                if (smem > 98 * 1024) return { nullptr, 0, 0, 0 }; \
+                if (smem > smem_max) return { nullptr, 0, 0, 0 }; \
                 void* fn = wide ? (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, true, false> \
                                 : (void*) exl3_moe_coop_dp4a_b_kernel<K_, H_, false, false>; \
                 return { fn, smem, tcols, DP4A_THREADS }; \

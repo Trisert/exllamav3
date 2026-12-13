@@ -447,6 +447,9 @@ class Model(Model_TPMixin, Model_LSMixin):
             return ids
         logits = lm.forward(lm.prepare_for_device(state, params), params)
         logits = logits[..., :getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)]
+        logits_fn = params.get("draft_logits_fn")
+        if logits_fn is not None:
+            logits = logits_fn(logits)
         if flag == "probe":
             # Probe round: full head answers, the sparse pick is recorded alongside for the drift statistics
             full_ids = torch.argmax(logits, dim = -1)
