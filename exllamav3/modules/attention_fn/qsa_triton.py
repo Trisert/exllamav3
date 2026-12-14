@@ -37,7 +37,7 @@ import triton.language as tl
 
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
-from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig, device_capability
+from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig, device_capability, smem_limit
 from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
 
 # Exact union-grouped QSA sparse prefill: groups G consecutive query rows so shared selected
@@ -867,7 +867,7 @@ def qsa_sparse_attend_union(
         kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
-    BM = 64
+    BM = 32 if (not ROCM and smem_limit(dev) < 65536 and 32 // group_size >= 2) else 64
     G = min(8, BM // group_size)
     n_groups = triton.cdiv(R, G)
     nb = triton.cdiv(pos0 + R, cr)
@@ -898,6 +898,9 @@ def qsa_sparse_attend_union(
                 bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)]
         else:
             bn_cands = [(64, 4, 1), (32, 4, 1)]
+    elif not ROCM and device_capability(dev)[0] < 7 and split_d:
+        # sm_60 (P100): BM=32 at num_warps=4 spills heavily to local memory (530 ms vs 26 ms at num_warps=8)
+        bn_cands = [(32, 8, 1), (64, 8, 1), (16, 8, 1), (32, 4, 1)]
     elif split_d and is_quant:
         bn_cands = [(32, 4, 1), (64, 4, 1), (32, 4, 2), (16, 4, 1)]
     elif split_d and device_capability(dev) == (12, 1):

@@ -7,7 +7,7 @@ from ...util.backend import ROCM, ATTN_SPLIT_WARPS_STAGES, DECODE_MAX_BSZ, attn_
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache, get_for_device
-from .smem import smem_limit
+from .smem import smem_limit, device_capability
 
 """
 Graph-captured decode attention (BC_Attention): the whole attention block for a decode step --
@@ -1171,6 +1171,10 @@ def build_bc_attn(module, layer, split_inputs: bool = False):
             layer.raw_k.device == torch.device(m.device)
         ))
     ):
+        _trace_build(m, None, "attn")
+        return None
+    if qsa_idx is not None and getattr(layer, "sysmem", False) and not ROCM and device_capability(m.device)[0] < 7:
+        # Pascal (sm_60) rejects Triton .acq_rel/.relaxed atomics in qsa_hot kernels; fall back to eager sysmem path.
         _trace_build(m, None, "attn")
         return None
     hot = layer.hot if (qsa_idx is not None and layer.sysmem and layer.hot is not None) else None
