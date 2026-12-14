@@ -912,12 +912,36 @@ def qsa_sparse_attend_union(
     cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
 
     with torch.cuda.device(dev):
-        bk_sc = min(256, triton.next_power_of_2(max(k_sel, 32)))
-        _qsa_union_scatter_kernel[(n_groups, G)](
-            pool_idx, bitmap, R, pos0, nb, nb_words,
-            K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
-            num_warps = 4,
-        )
+        if not ROCM and device_capability(dev)[0] < 7:
+            # Pascal (sm_60) rejects PTX .acq_rel/.relaxed scope modifiers emitted by Triton tl.atomic_*
+            bm_u8 = bitmap.view(torch.uint8)
+            for j in range(G):
+                rows_j = torch.arange(j, R, G, device = dev)
+                if rows_j.numel() == 0:
+                    continue
+                g_ids = rows_j // G
+                bit = 1 << j
+                p_j = pool_idx[rows_j, :k_sel]
+                valid = (p_j >= 0) & (p_j < nb)
+                if valid.any():
+                    g_sel = g_ids.unsqueeze(1).expand_as(p_j)[valid].long()
+                    b_sel = p_j[valid].long()
+                    bm_u8[g_sel, b_sel] |= bit
+                vis_j = pos0 + rows_j + 1
+                tail_mask = (vis_j % cr) != 0
+                if tail_mask.any():
+                    tb = (vis_j[tail_mask] // cr).long()
+                    tg = g_ids[tail_mask].long()
+                    t_ok = tb < nb
+                    if t_ok.any():
+                        bm_u8[tg[t_ok], tb[t_ok]] |= bit
+        else:
+            bk_sc = min(256, triton.next_power_of_2(max(k_sel, 32)))
+            _qsa_union_scatter_kernel[(n_groups, G)](
+                pool_idx, bitmap, R, pos0, nb, nb_words,
+                K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
+                num_warps = 4,
+            )
         _qsa_union_compact_kernel[(n_groups,)](
             bitmap, bt_arg, union_phys, union_blks, union_masks, union_len,
             nb, nb_words, max_u,

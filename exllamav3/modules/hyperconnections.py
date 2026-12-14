@@ -813,6 +813,30 @@ class GatedResidual(Module):
                         _warn_hc_pending_mismatch(pend, streams)
                     hc_flush(params)
             M = self.proj_m + 1
+            if cached:
+                ws_key = (g_tensor_cache.gen, id(g_tensor_cache.cache), R, Dh, M, self.use_combine, dev)
+                wc = self._ws_cache
+                if wc is not None and wc[0] == ws_key:
+                    dots, post0, post1, mixed = wc[1]
+                else:
+                    dots = g_tensor_cache.get_bucketed(dev, R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
+                    if self.use_combine:
+                        post0 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post").view(R, H)
+                        post1 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_mix_post_b").view(R, H)
+                    else:
+                        post0 = post1 = None
+                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
+                    self._ws_cache = (ws_key, (dots, post0, post1, mixed))
+                if post0 is None:
+                    post = None
+                elif post_prev is not None and post0.data_ptr() == post_prev.data_ptr():
+                    post = post1
+                else:
+                    post = post0
+            else:
+                dots = torch.empty((R, M, H), dtype = torch.float, device = dev)
+                post = torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None
+                mixed = torch.empty((R, Dh), dtype = torch.half, device = dev)
             ext.gr_mix(s3, xw, self.proj_h[: self.proj_m], self.upx_h, self.w_h, self.rms_eps, dots, post, mixed,
                        y_prev, post_prev, _gr_mix3)
         else:

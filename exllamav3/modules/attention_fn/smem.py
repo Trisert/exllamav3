@@ -55,9 +55,14 @@ def smem_limit(device) -> int:
         lim = getattr(props, "shared_memory_per_block_optin", 0)
         if not lim and torch.version.hip:
             # ROCm has no opt-in tier (the property is absent): the per-block LDS is the limit
-            lim = props.shared_memory_per_block
+            lim = getattr(props, "shared_memory_per_block", 0)
+        if not lim and not torch.version.hip:
+            # Older PyTorch builds (e.g. 2.6) omit shared_memory_per_block_optin on CudaDeviceProperties;
+            # query cudaDevAttrMaxSharedMemoryPerBlockOptin directly so sm_60 (48 KB) is not misreported as 64 KB.
+            from ...ext import exllamav3_ext as ext
+            lim = ext.g_get_smem_max(idx)
         if not lim:
-            lim = 64 * 1024 if props.major < 8 else 96 * 1024
+            lim = 48 * 1024 if props.major < 7 else (64 * 1024 if props.major < 8 else 96 * 1024)
         if _env_limit:
             lim = min(lim, _env_limit)
         _limit[idx] = lim
