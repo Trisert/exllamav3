@@ -779,19 +779,35 @@ class BCAttn:
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
-            fewq_bn = 64 if (not ROCM and smem_limit(dev) < 65536) else 128
-            k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
-                {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
-                 "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
-                 "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
-                 "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
-                | {n: "constexpr" for n in (
-                    "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
-                    "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
-                dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
-                     S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
-                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
+            fewq_native_mode = os.environ.get("EXL3_DSA_FEWQ_NATIVE", "1")
+            fewq_native = (
+                not ROCM and
+                fewq_native_mode != "0" and
+                Hi == 4 and Di == 128 and
+                (fewq_native_mode == "2" or device_capability(dev)[0] < 7)
+            )
+            fewq_bn = 64 if (fewq_native or (not ROCM and smem_limit(dev) < 65536)) else 128
+            if fewq_native:
+                with torch.cuda.device(dev):
+                    k_fewq = ext.make_dsa_fewq_native(
+                        H_i = Hi, D_i = Di, S_stride = s_max, compress_rate = cr,
+                        scale = float(idx.scale), block_n = fewq_bn, seq = q_len,
+                        multirow = bool(mr), epp = PAGE_SIZE // cr,
+                        score_fp32 = (idx.SCORE_DTYPE == torch.float),
+                    )
+            else:
+                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
+                    {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
+                     "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
+                     "T": bnd_t, "R": "i32", "q_pos0": bnd_t,
+                     "bound_max": bnd_t, "block_table": "*i32:16", "num_pages_per_row": "i32"}
+                    | {n: "constexpr" for n in (
+                        "H_i", "H_pad", "D_i", "S_stride", "compress_rate", "scale", "BLOCK_N",
+                        "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
+                    dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
+                         S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
+                         BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
+                         DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
             fewq_gy = s_max // fewq_bn
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
@@ -804,6 +820,13 @@ class BCAttn:
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
             ct = "*i32:16" if self.quant else "*fp16:16"
+            sp_ws = os.environ.get("EXL3_QSA_SPLIT_WS")
+            if sp_ws:
+                sp_warps, sp_stages = (int(x) for x in sp_ws.split(","))
+            elif not ROCM and device_capability(dev) == (6, 0):
+                sp_warps, sp_stages = 8, 1
+            else:
+                sp_warps, sp_stages = _SPLIT_WARPS, _SPLIT_STAGES
             k_sp_split = _compile_kernel(dev, _qsa_sparse_split_kernel,
                 {"q": "*fp16:16", "k_cache": ct, "v_cache": ct, "block_table": "*i32:16",
                  "indices": "*i32:16", "partial_o": "*fp32:16", "partial_ml": "*fp32:16",
@@ -817,7 +840,7 @@ class BCAttn:
                      head_dim = self.head_dim, K_pad = k_pad,
                      scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
                      PAGED = 1, QCK = self.k_bits, QCV = self.v_bits, FINAL = False, SEQ = q_len),
-                _SPLIT_WARPS, _SPLIT_STAGES, pointer_range_32 = pr32)
+                sp_warps, sp_stages, pointer_range_32 = pr32)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
             sp_sig_c = {

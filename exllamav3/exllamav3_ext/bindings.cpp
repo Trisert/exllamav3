@@ -28,6 +28,7 @@
 #include "attn_res.cuh"
 #include "markov_head.cuh"
 #include "qsa_hot.cuh"
+#include "dsa_fewq_native.h"
 
 #include "quant/quantize.cuh"
 #include "quant/pack.cuh"
@@ -448,6 +449,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("make_decode_split_native", &make_decode_split_native,
           py::arg("group"), py::arg("head_dim"), py::arg("bits"), py::arg("scale"), py::arg("n_kv_heads"),
           py::arg("page_size"), py::arg("live_split"), py::arg("block_rows"));
+    m.def("make_dsa_fewq_native", &make_dsa_fewq_native,
+          py::arg("H_i"), py::arg("D_i"), py::arg("S_stride"), py::arg("compress_rate"),
+          py::arg("scale"), py::arg("block_n"), py::arg("seq"), py::arg("multirow"),
+          py::arg("epp"), py::arg("score_fp32"));
     m.def("qsa_hot_step", &qsa_hot_step, "qsa_hot_step");
     #include "libtorch/shared_kv_attention_bc.h"
     #include "libtorch/mla_attention_bc.h"
