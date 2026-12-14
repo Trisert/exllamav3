@@ -313,6 +313,23 @@ def hot_step(
     kp = int(pool_idx.shape[1]) if sparse else 0
     pi = pool_idx if sparse else hot.state
     gx, gy = entry_grid(bsz, q_len, sparse, threshold, kp, hot.block)
+    cap = hot.num_slots if capacity is None else min(capacity, hot.num_slots)
+    from ...util.backend import ROCM
+    from .smem import device_capability
+    if not ROCM and device_capability(hot.slot_of.device)[0] < 7:
+        from ...ext import exllamav3_ext as ext
+        w = plane_words(hot) + [0] * (4 - len(hot.hot))
+        ext.qsa_hot_step(
+            block_table, cache_seqlens, pi,
+            hot.slot_of, hot.owner, hot.stamp, hot.claim, hot.state, hot.misses, vbt,
+            [h.view(torch.int32) for h in hot.host],
+            [p.view(torch.int32) for p in hot.hot],
+            gx, gy, cap,
+            1 if sparse else 0, q_len, bsz * q_len if sparse else 0, kp if sparse else 0,
+            hot.block, hot.blocks_per_page, int(vbt.shape[1]), hot.num_slots,
+            w[0], w[1], w[2], w[3],
+        )
+        return
     ec = entry_consts(hot, bsz, q_len, sparse, kp)
     _qsa_hot_claim_kernel[(gx, gy)](
         block_table, cache_seqlens, pi,
@@ -326,7 +343,6 @@ def hot_step(
             pairs.extend((hot.host[i].view(torch.int32), hot.hot[i].view(torch.int32)))
         else:
             pairs.extend((dead, dead))
-    cap = hot.num_slots if capacity is None else min(capacity, hot.num_slots)
     _qsa_hot_fill_kernel[(cap,)](
         *pairs, hot.slot_of, hot.owner, hot.stamp, hot.state, hot.misses,
         num_warps = FILL_WARPS, **fill_consts(hot),

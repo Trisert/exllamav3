@@ -779,6 +779,7 @@ class BCAttn:
             pool_idx = sbuf("bca_qsa_pool_idx", R, kp_pool, dtype = torch.int32)
             indices = sbuf("bca_qsa_indices", R, k_pad, dtype = torch.int32)
 
+            fewq_bn = 64 if (not ROCM and smem_limit(dev) < 65536) else 128
             k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel,
                 {"q_idx": "*fp16:16", "w": "*fp16:16", "k_idx": "*fp16:16",
                  "scores": "*fp32:16" if idx.SCORE_DTYPE == torch.float else "*fp16:16",
@@ -789,9 +790,9 @@ class BCAttn:
                     "SEQ", "MULTIROW", "EPP", "DEBUG_BOUNDS", "DEBUG_PAGES")},
                 dict(H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                      S_stride = s_max, compress_rate = cr, scale = float(idx.scale),
-                     BLOCK_N = 128, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
+                     BLOCK_N = fewq_bn, SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // cr,
                      DEBUG_BOUNDS = 0, DEBUG_PAGES = 0), 8, 2, pointer_range_32 = pr32)
-            fewq_gy = s_max // 128
+            fewq_gy = s_max // fewq_bn
 
             k_expand = _compile_kernel(dev, _dsa_pool_expand_kernel,
                 {"pool_idx": "*i32:16", "out": "*i32:16", "q_pos0": bnd_t}
@@ -867,17 +868,26 @@ class BCAttn:
         from .qsa_hot import (
             _qsa_hot_claim_kernel, _qsa_hot_fill_kernel, _qsa_hot_map_kernel,
             CLAIM_SIG, FILL_SIG, MAP_SIG, CLAIM_WARPS, FILL_WARPS,
-            entry_consts, fill_consts, map_consts, entry_grid,
+            entry_consts, fill_consts, map_consts, entry_grid, plane_words,
         )
         dev, hot, kp = self.device, self.hot, self.qsa_kp_pool
         sparse = regime == 1
+        gx, gy = entry_grid(bsz, q_len, sparse, self.qsa_threshold, kp, hot.block)
+        fill_programs = min(self._hot_entries(bsz, q_len, regime), hot.num_slots)
+        if not ROCM and device_capability(dev)[0] < 7:
+            w = plane_words(hot) + [0] * (4 - len(hot.hot))
+            self.bc.configure_slot_hot(
+                bsz, q_len, regime, None, None, None, gx, gy, fill_programs,
+                True, w[0], w[1], w[2], w[3],
+                1 if sparse else 0, q_len, bsz * q_len if sparse else 0, kp if sparse else 0,
+                hot.block, hot.blocks_per_page, int(self.hot_vbt.shape[1]), hot.num_slots,
+            )
+            return
         k_claim = _compile_kernel(dev, _qsa_hot_claim_kernel, CLAIM_SIG,
                                   entry_consts(hot, bsz, q_len, sparse, kp), CLAIM_WARPS, 1)
         k_fill = _compile_kernel(dev, _qsa_hot_fill_kernel, FILL_SIG, fill_consts(hot), FILL_WARPS, 1)
         k_map = _compile_kernel(dev, _qsa_hot_map_kernel, MAP_SIG,
                                 map_consts(hot, bsz, q_len, sparse, kp, self.hot_vbt.shape[1]), CLAIM_WARPS, 1)
-        gx, gy = entry_grid(bsz, q_len, sparse, self.qsa_threshold, kp, hot.block)
-        fill_programs = min(self._hot_entries(bsz, q_len, regime), hot.num_slots)
         self.bc.configure_slot_hot(bsz, q_len, regime, k_claim, k_fill, k_map, gx, gy, fill_programs)
 
     def step(
@@ -1171,10 +1181,6 @@ def build_bc_attn(module, layer, split_inputs: bool = False):
             layer.raw_k.device == torch.device(m.device)
         ))
     ):
-        _trace_build(m, None, "attn")
-        return None
-    if qsa_idx is not None and getattr(layer, "sysmem", False) and not ROCM and device_capability(m.device)[0] < 7:
-        # Pascal (sm_60) rejects Triton .acq_rel/.relaxed atomics in qsa_hot kernels; fall back to eager sysmem path.
         _trace_build(m, None, "attn")
         return None
     hot = layer.hot if (qsa_idx is not None and layer.sysmem and layer.hot is not None) else None

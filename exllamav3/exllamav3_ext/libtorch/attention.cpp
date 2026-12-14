@@ -16,6 +16,7 @@
 #include "../dsa_topk.cuh"
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
+#include "../qsa_hot.cuh"
 
 // Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
 // residual site hands over its three normed mixes)
@@ -566,13 +567,17 @@ void BC_Attention::configure_slot_hot
     std::shared_ptr<TritonKernel> k_map,
     int gx,
     int gy,
-    int fill_programs
+    int fill_programs,
+    bool hot_native,
+    int w0, int w1, int w2, int w3,
+    int sparse, int seq, int R, int kp,
+    int blk, int bpp, int vbt_stride, int num_slots
 )
 {
     TORCH_CHECK(hot, "BC_Attention: configure_slot_hot without set_hot");
     Slot& s = slot(bsz, q_len, regime);
     TORCH_CHECK(s.configured, "BC_Attention: configure_slot before configure_slot_hot");
-    TORCH_CHECK(k_claim && k_fill && k_map && gx > 0 && gy > 0 && fill_programs > 0,
+    TORCH_CHECK(gx > 0 && gy > 0 && fill_programs > 0 && (hot_native || (k_claim && k_fill && k_map)),
                 "BC_Attention: hot stages missing");
     s.k_hot_claim = std::move(k_claim);
     s.k_hot_fill = std::move(k_fill);
@@ -580,6 +585,19 @@ void BC_Attention::configure_slot_hot
     s.hot_gx = gx;
     s.hot_gy = gy;
     s.hot_fill_programs = fill_programs;
+    s.hot_native = hot_native;
+    s.hot_w0 = w0;
+    s.hot_w1 = w1;
+    s.hot_w2 = w2;
+    s.hot_w3 = w3;
+    s.hot_sparse = sparse;
+    s.hot_seq = seq;
+    s.hot_R = R;
+    s.hot_KP = kp;
+    s.hot_blk = blk;
+    s.hot_bpp = bpp;
+    s.hot_vbt_stride = vbt_stride;
+    s.hot_num_slots = num_slots;
 }
 
 void BC_Attention::hot_stages
@@ -592,6 +610,21 @@ void BC_Attention::hot_stages
     Graph* graph
 )
 {
+    if (s.hot_native)
+    {
+        qsa_hot_stages_native(
+            cache_k, hot_k, cache_v, hot_v,
+            cache_k_scales, hot_k_scales, cache_v_scales, hot_v_scales,
+            hot_slot_of, hot_owner, hot_stamp, hot_claim, hot_state, hot_misses, hot_vbt,
+            cache_seqlens, block_table, pool_idx,
+            s.hot_gx, s.hot_gy, s.hot_fill_programs,
+            s.hot_sparse, s.hot_seq, s.hot_R, s.hot_KP, s.hot_blk, s.hot_bpp,
+            s.hot_vbt_stride, s.hot_num_slots,
+            s.hot_w0, s.hot_w1, s.hot_w2, s.hot_w3,
+            quant_cache, stream, graph
+        );
+        return;
+    }
     TORCH_CHECK(s.k_hot_claim, "BC_Attention: slot has no hot stages");
     void* state = hot_state.data_ptr();
     {

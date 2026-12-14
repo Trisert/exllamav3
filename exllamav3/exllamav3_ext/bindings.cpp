@@ -27,6 +27,7 @@
 #include "dflash2.cuh"
 #include "attn_res.cuh"
 #include "markov_head.cuh"
+#include "qsa_hot.cuh"
 
 #include "quant/quantize.cuh"
 #include "quant/pack.cuh"
@@ -447,6 +448,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("make_decode_split_native", &make_decode_split_native,
           py::arg("group"), py::arg("head_dim"), py::arg("bits"), py::arg("scale"), py::arg("n_kv_heads"),
           py::arg("page_size"), py::arg("live_split"), py::arg("block_rows"));
+    m.def("qsa_hot_step", &qsa_hot_step, "qsa_hot_step");
     #include "libtorch/shared_kv_attention_bc.h"
     #include "libtorch/mla_attention_bc.h"
     #include "libtorch/gated_rmsnorm_bc.h"

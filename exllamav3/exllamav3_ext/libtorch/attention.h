@@ -258,6 +258,10 @@ struct BC_Attention
         int hot_gx = 0;
         int hot_gy = 0;
         int hot_fill_programs = 0;
+        bool hot_native = false;
+        int hot_w0 = 0, hot_w1 = 0, hot_w2 = 0, hot_w3 = 0;
+        int hot_sparse = 0, hot_seq = 0, hot_R = 0, hot_KP = 0;
+        int hot_blk = 0, hot_bpp = 0, hot_vbt_stride = 0, hot_num_slots = 0;
 
         // Inkling2-family statics (configure_slot_extras)
         at::Tensor kvc;          // (2, R, kvh * hd) K/V after their convolutions (k4 / v4 then view these)
@@ -459,7 +463,11 @@ struct BC_Attention
         std::shared_ptr<TritonKernel> k_map,
         int gx,
         int gy,
-        int fill_programs
+        int fill_programs,
+        bool hot_native = false,
+        int w0 = 0, int w1 = 0, int w2 = 0, int w3 = 0,
+        int sparse = 0, int seq = 0, int R = 0, int kp = 0,
+        int blk = 0, int bpp = 0, int vbt_stride = 0, int num_slots = 0
     );
 
     // Attaches the Inkling2-family statics to an already-configured slot, each for its armed stage group

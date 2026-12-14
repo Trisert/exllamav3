@@ -218,12 +218,16 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
     py::arg("bsz"),
     py::arg("q_len"),
     py::arg("regime"),
-    py::arg("k_claim"),
-    py::arg("k_fill"),
-    py::arg("k_map"),
+    py::arg("k_claim") = nullptr,
+    py::arg("k_fill") = nullptr,
+    py::arg("k_map") = nullptr,
     py::arg("gx"),
     py::arg("gy"),
-    py::arg("fill_programs")
+    py::arg("fill_programs"),
+    py::arg("hot_native") = false,
+    py::arg("w0") = 0, py::arg("w1") = 0, py::arg("w2") = 0, py::arg("w3") = 0,
+    py::arg("sparse") = 0, py::arg("seq") = 0, py::arg("R") = 0, py::arg("kp") = 0,
+    py::arg("blk") = 0, py::arg("bpp") = 0, py::arg("vbt_stride") = 0, py::arg("num_slots") = 0
 )
 .def("set_head_clip", &BC_Attention::set_head_clip,
     py::arg("q_scale"),

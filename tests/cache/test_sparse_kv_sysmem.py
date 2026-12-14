@@ -582,6 +582,24 @@ def test_qsa_hot_cache_claim_fill_map_and_invalidation(device, quant):
         for hp, vp in zip(hot.host, hot.hot):
             assert torch.equal(vp[slot5], hp[phys_p0, 20:24])
 
+        # Batched q_len=3 speculative step verifies native multi-row sparse + write-tail handling
+        cs3 = cs2 + 1
+        pool3 = pool_idx[[0, 0, 1, 2, 2, 3]].contiguous()
+        hot_step(hot, bt, cs3, q_len = 3, vbt = vbt, pool_idx = pool3)
+        torch.cuda.synchronize(device)
+        assert int(hot.state[5].item()) == 0
+        for b in range(2):
+            js = set(int(x) for x in pool3[b * 3:(b + 1) * 3].reshape(-1).tolist() if x >= 0)
+            s0 = int(cs3[b].item())
+            js.update(range(s0 // 4, (s0 + 2) // 4 + 1))
+            for j in js:
+                slot = int(vbt[b, j].item())
+                assert 0 <= slot < hot.num_slots
+                phys_page = int(bt[b, j // bpp].item())
+                off = (j % bpp) * 4
+                for hp, vp in zip(hot.host, hot.hot):
+                    assert torch.equal(vp[slot], hp[phys_page, off:off + 4])
+
         # pages_rewritten drops residency
         layer.pages_rewritten(phys_p0)
         assert bool((hot.slot_of[phys_p0] == -1).all())
