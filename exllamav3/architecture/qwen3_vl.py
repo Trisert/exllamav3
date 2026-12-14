@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import numpy as np
 import torch
+import torch.nn.functional as F
 from ..model.config import Config
 from ..model.model import Model
 from ..util.rope import RopeStyle, RopeSettings
@@ -173,6 +174,10 @@ class Qwen3VLVisionModel(Model):
     ):
         super().__init__(config, **kwargs)
         self.config = config
+        self.key_prefix = key_prefix
+        self._cpu_vision = False
+        self._cpu_weights = None
+        self._cpu_dtype = torch.float32
         self.caps.update({
             "image_input": True,
             "default_vision_bits": 6,
@@ -278,6 +283,156 @@ class Qwen3VLVisionModel(Model):
                 qmap = "block",
             )
         ]
+
+
+    def _can_run_cpu_vision(self) -> bool:
+        if os.environ.get("EXL3_VISION_CPU", "0") == "0":
+            return False
+        tensors = self.config.stc.list_tensors(prefix = self.key_prefix)
+        return not any(k.endswith(".trellis") for k in tensors)
+
+
+    @override
+    def load_gen(self, *args, **kwargs):
+        req_dev = kwargs.get("device")
+        force_cpu = req_dev is not None and torch.device(req_dev).type == "cpu"
+        if not (force_cpu or self._can_run_cpu_vision()):
+            yield from super().load_gen(*args, **kwargs)
+            return
+
+        v = self.config.vision
+        kp = self.key_prefix
+        dt = self._cpu_dtype
+        is_gen = kwargs.get("generator", True)
+        cb = kwargs.get("callback")
+        total = v.depth + 3
+
+        def _get_cpu(key: str, optional: bool = False):
+            t = self.config.stc.get_tensor(key, "cpu", optional = optional, allow_bf16 = True)
+            return None if t is None else t.to(dt).contiguous()
+
+        weights = {
+            "patch_w": _get_cpu(f"{kp}.patch_embed.proj.weight").reshape(v.hidden_size, -1).contiguous(),
+            "patch_b": _get_cpu(f"{kp}.patch_embed.proj.bias", optional = True),
+            "blocks": [],
+            "deepstack": {},
+        }
+        if cb: cb(0, total)
+        if is_gen: yield 0, total
+
+        self.modules[1].load(torch.device("cpu"))
+        self.modules[1].embedding.weight.data = self.modules[1].embedding.weight.data.to(dt)
+        if cb: cb(1, total)
+        if is_gen: yield 1, total
+
+        for idx in range(v.depth):
+            bp = f"{kp}.blocks.{idx}"
+            weights["blocks"].append({
+                "nw1": _get_cpu(f"{bp}.norm1.weight"),
+                "nb1": _get_cpu(f"{bp}.norm1.bias", optional = True),
+                "qkv_w": _get_cpu(f"{bp}.attn.qkv.weight"),
+                "qkv_b": _get_cpu(f"{bp}.attn.qkv.bias", optional = True),
+                "proj_w": _get_cpu(f"{bp}.attn.proj.weight"),
+                "proj_b": _get_cpu(f"{bp}.attn.proj.bias", optional = True),
+                "nw2": _get_cpu(f"{bp}.norm2.weight"),
+                "nb2": _get_cpu(f"{bp}.norm2.bias", optional = True),
+                "fc1_w": _get_cpu(f"{bp}.mlp.linear_fc1.weight"),
+                "fc1_b": _get_cpu(f"{bp}.mlp.linear_fc1.bias", optional = True),
+                "fc2_w": _get_cpu(f"{bp}.mlp.linear_fc2.weight"),
+                "fc2_b": _get_cpu(f"{bp}.mlp.linear_fc2.bias", optional = True),
+            })
+            if idx in v.deepstack_visual_indexes:
+                mi = v.deepstack_visual_indexes.index(idx)
+                dp = f"{kp}.deepstack_merger_list.{mi}"
+                weights["deepstack"][idx] = {
+                    "nw": _get_cpu(f"{dp}.norm.weight"),
+                    "nb": _get_cpu(f"{dp}.norm.bias", optional = True),
+                    "fc1_w": _get_cpu(f"{dp}.linear_fc1.weight"),
+                    "fc1_b": _get_cpu(f"{dp}.linear_fc1.bias", optional = True),
+                    "fc2_w": _get_cpu(f"{dp}.linear_fc2.weight"),
+                    "fc2_b": _get_cpu(f"{dp}.linear_fc2.bias", optional = True),
+                }
+            if cb: cb(idx + 2, total)
+            if is_gen: yield idx + 2, total
+
+        mp = f"{kp}.merger"
+        weights["m_nw"] = _get_cpu(f"{mp}.norm.weight")
+        weights["m_nb"] = _get_cpu(f"{mp}.norm.bias", optional = True)
+        weights["m_fc1_w"] = _get_cpu(f"{mp}.linear_fc1.weight")
+        weights["m_fc1_b"] = _get_cpu(f"{mp}.linear_fc1.bias", optional = True)
+        weights["m_fc2_w"] = _get_cpu(f"{mp}.linear_fc2.weight")
+        weights["m_fc2_b"] = _get_cpu(f"{mp}.linear_fc2.bias", optional = True)
+
+        self._cpu_weights = weights
+        self._cpu_vision = True
+        self.output_device = torch.device("cpu")
+        if cb: cb(total, total)
+        if is_gen: yield total, total
+
+
+    @override
+    def unload(self):
+        self._cpu_weights = None
+        self._cpu_vision = False
+        super().unload()
+
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, **kwargs):
+        if not self._cpu_vision:
+            return super().forward(x, params, **kwargs)
+
+        v = self.config.vision
+        w = self._cpu_weights
+        dt = self._cpu_dtype
+        merge_size = v.spatial_merge_size ** 2
+        in_size = v.hidden_size * merge_size
+        bsz, seqlen, _ = x.shape
+
+        with torch.inference_mode():
+            x = x.to(device = "cpu", dtype = dt)
+            x = F.linear(x.reshape(-1, w["patch_w"].shape[1]), w["patch_w"], w["patch_b"])
+            x = x.view(bsz, seqlen, v.hidden_size)
+
+            pos_emb = self.modules[1].fast_pos_embed_interpolate(params["grid_thw"])
+            x = x + pos_emb.to(dt)
+
+            inv_freq = params["inv_freq"].to(device = "cpu", dtype = dt)
+            cos = torch.cos(inv_freq)[None, None, :, :]
+            sin = torch.sin(inv_freq)[None, None, :, :]
+            hd2 = v.head_dim // 2
+
+            for idx, blk in enumerate(w["blocks"]):
+                h = F.layer_norm(x, (v.hidden_size,), blk["nw1"], blk["nb1"], v.layernorm_eps)
+                qkv = F.linear(h, blk["qkv_w"], blk["qkv_b"]).view(bsz, seqlen, 3, v.num_heads, v.head_dim)
+                q = qkv[:, :, 0].transpose(1, 2)
+                k = qkv[:, :, 1].transpose(1, 2)
+                v_t = qkv[:, :, 2].transpose(1, 2)
+
+                q1, q2 = q[..., :hd2], q[..., hd2:]
+                q = torch.cat((q1 * cos - q2 * sin, q2 * cos + q1 * sin), dim = -1)
+                k1, k2 = k[..., :hd2], k[..., hd2:]
+                k = torch.cat((k1 * cos - k2 * sin, k2 * cos + k1 * sin), dim = -1)
+
+                a = F.scaled_dot_product_attention(q, k, v_t, is_causal = False)
+                a = a.transpose(1, 2).reshape(bsz, seqlen, v.hidden_size)
+                x = x + F.linear(a, blk["proj_w"], blk["proj_b"])
+
+                h2 = F.layer_norm(x, (v.hidden_size,), blk["nw2"], blk["nb2"], v.layernorm_eps)
+                m = F.gelu(F.linear(h2, blk["fc1_w"], blk["fc1_b"]), approximate = "tanh")
+                x = x + F.linear(m, blk["fc2_w"], blk["fc2_b"])
+
+                if idx in w["deepstack"]:
+                    ds = w["deepstack"][idx]
+                    y_ds = F.layer_norm(x.view(-1, in_size), (in_size,), ds["nw"], ds["nb"], 1e-6)
+                    y_ds = F.gelu(F.linear(y_ds, ds["fc1_w"], ds["fc1_b"]), approximate = "tanh")
+                    y_ds = F.linear(y_ds, ds["fc2_w"], ds["fc2_b"]).view(bsz, -1, v.out_hidden_size)
+                    params.setdefault("deepstack", []).append(y_ds.to(torch.float))
+
+            y = F.layer_norm(x, (v.hidden_size,), w["m_nw"], w["m_nb"], 1e-6).view(-1, in_size)
+            y = F.gelu(F.linear(y, w["m_fc1_w"], w["m_fc1_b"]), approximate = "tanh")
+            y = F.linear(y, w["m_fc2_w"], w["m_fc2_b"]).view(bsz, -1, v.out_hidden_size)
+            return y.to(torch.float)
 
 
     def preprocess(
